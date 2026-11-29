@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Dashboard · IronPeak Gym{% endblock %}
+{% block content %}
+  {% if user.role == 'admin' %}
+    <h2 class="h4 fw-bold mb-4">Admin Operations Dashboard</h2>
+    <div class="row g-3 mb-4">
+      <div class="col-md-3"><div class="card p-3"><div class="text-muted small">Total Members</div><div class="fs-3 fw-bold">{{ total_members }}</div></div></div>
+      <div class="col-md-3"><div class="card p-3"><div class="text-muted small">Active / Expired</div><div class="fs-3 fw-bold">{{ active_members }} / {{ expired_members }}</div></div></div>
+      <div class="col-md-3"><div class="card p-3"><div class="text-muted small">Today Attendance</div><div class="fs-3 fw-bold">{{ today_attendance }}</div></div></div>
+      <div class="col-md-3"><div class="card p-3"><div class="text-muted small">Total Revenue</div><div class="fs-3 fw-bold">${{ total_revenue }}</div></div></div>
+    </div>
+  {% elif user.role == 'trainer' %}
+    <h2 class="h4 fw-bold mb-4">Trainer Dashboard — {{ trainer.user.get_full_name }}</h2>
+    <p class="text-muted">Assigned Members: {{ assigned_members.count }} | Workouts: {{ workouts_count }} | Diets: {{ diets_count }}</p>
+  {% else %}
+    <h2 class="h4 fw-bold mb-4">Member Dashboard — {{ member.user.get_full_name }}</h2>
+    <p>Plan: <strong>{{ member.plan|default:"Pending" }}</strong> · Status: <strong>{{ member.membership_status }}</strong> · Expires: {{ member.membership_end_date|default:"—" }}</p>
+    <form method="post" action="{% url 'attendance_checkin' %}" class="mb-4">
+      {% csrf_token %}
+      <button type="submit" class="btn btn-dark btn-sm">Check In Today</button>
+    </form>
+  {% endif %}
+{% endblock %}
