@@ -1,5 +1,12 @@
 # IronPeak Gym Management System — Django + MySQL Source & Setup Guide
 
+> **Status: legacy, unfinished, and unused.** The running application is the
+> React + Express + SQLite app in the repository root. This folder is a parallel
+> Django/MySQL draft that cannot start as committed: it has no `manage.py`, no
+> `__init__.py`/`wsgi.py`/`asgi.py`, no app config or migrations, and the
+> `registration/login.html` / `registration/register.html` templates are missing.
+> Keep it for reference only.
+
 This directory contains the Python Django + MySQL relational schema, models, forms, RBAC decorators, views, URLs, and Bootstrap 5 templates alongside the live Node/React application running on port 3000.
 
 ## 1. Install Dependencies

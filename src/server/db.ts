@@ -4,11 +4,15 @@ import path from 'node:path';
 import fs from 'node:fs';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+
+const DB_PATH = process.env.DB_PATH
+  ? path.resolve(process.env.DB_PATH)
+  : path.join(DATA_DIR, 'ironpeak_gym.db');
+const DB_DIR = path.dirname(DB_PATH);
+if (!fs.existsSync(DB_DIR)) {
+  fs.mkdirSync(DB_DIR, { recursive: true });
 }
 
-const DB_PATH = path.join(DATA_DIR, 'ironpeak_gym.db');
 export const db = new DatabaseSync(DB_PATH);
 
 db.exec('PRAGMA journal_mode = WAL;');
@@ -31,7 +35,13 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 export function todayISO(): string {
-  return new Date().toISOString().slice(0, 10);
+  // Use the server's local calendar date. `toISOString()` is UTC and would
+  // report the previous day for users east of UTC between midnight and 05:30.
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
 }
 
 export function addDaysISO(baseDateStr: string, days: number): string {
@@ -43,6 +53,10 @@ export function addDaysISO(baseDateStr: string, days: number): string {
 export function nowTimeHHMM(): string {
   const now = new Date();
   return now.toTimeString().slice(0, 5);
+}
+
+export function purgeExpiredSessions(): void {
+  db.prepare(`DELETE FROM sessions WHERE expires_at < ?`).run(new Date().toISOString());
 }
 
 export function initSchema(): void {

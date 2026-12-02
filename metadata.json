@@ -1,6 +1,5 @@
 {
   "name": "IronPeak Gym Management System",
   "description": "Complete multi-role Gym Management System with Admin, Trainer, and Member portals for memberships, payments, workout & diet plans, attendance, and fitness progress tracking.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "requestFramePermissions": []
 }

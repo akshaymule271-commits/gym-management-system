@@ -1,8 +1,8 @@
+import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
-import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
 import {
   db,
@@ -14,6 +14,7 @@ import {
   todayISO,
   addDaysISO,
   nowTimeHHMM,
+  purgeExpiredSessions,
 } from './src/server/db.ts';
 import {
   createSession,
@@ -24,13 +25,45 @@ import {
   type AuthRequest,
 } from './src/server/auth.ts';
 
-dotenv.config();
-
 initSchema();
 seedDatabaseIfEmpty();
+purgeExpiredSessions();
 
 const app = express();
+app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// Simple in-memory limiter for credential endpoints. Good enough for a
+// single-process deployment; use a shared store if this ever runs on
+// multiple instances.
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_MAX_ATTEMPTS = 20;
+
+function rateLimitAuth(req: express.Request, res: express.Response, next: express.NextFunction): void {
+  const key = req.ip || 'unknown';
+  const now = Date.now();
+  const entry = authAttempts.get(key);
+
+  if (!entry || entry.resetAt <= now) {
+    authAttempts.set(key, { count: 1, resetAt: now + AUTH_WINDOW_MS });
+    next();
+    return;
+  }
+
+  entry.count += 1;
+  if (entry.count > AUTH_MAX_ATTEMPTS) {
+    res.status(429).json({ error: 'Too many attempts. Please try again in 15 minutes.' });
+    return;
+  }
+  next();
+}
 
 function parsePositiveInt(val: unknown, fallback: number): number {
   const n = Number(val);
@@ -148,7 +181,7 @@ app.post('/api/auth/register', (req, res) => {
   }
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', rateLimitAuth, (req, res) => {
   try {
     const { identifier, password } = req.body ?? {};
     if (!identifier || !password) {
@@ -262,7 +295,7 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/auth/forgot-password', (req, res) => {
+app.post('/api/auth/forgot-password', rateLimitAuth, (req, res) => {
   try {
     const { email, phone } = req.body ?? {};
     if (!email || !phone) {
@@ -1290,14 +1323,23 @@ app.get('/api/payments', requireAuth, requireRole('admin', 'member'), (req: Auth
       )
       .all(...params, pageSize, (page - 1) * pageSize);
 
+    const scopeClauses: string[] = [];
+    const scopeParams: (string | number)[] = [];
+    if (req.user!.role === 'member') {
+      scopeClauses.push('py.member_id = ?');
+      scopeParams.push(req.user!.member_id ?? -1);
+    }
+    const scopeSQL = scopeClauses.length ? `WHERE ${scopeClauses.join(' AND ')}` : '';
+
     const summary = db
       .prepare(
         `SELECT
-           COALESCE(SUM(CASE WHEN status = 'Completed' THEN amount ELSE 0 END), 0) as total_completed,
-           COALESCE(SUM(CASE WHEN status = 'Pending' THEN amount ELSE 0 END), 0) as total_pending
-         FROM payments`
+           COALESCE(SUM(CASE WHEN py.status = 'Completed' THEN py.amount ELSE 0 END), 0) as total_completed,
+           COALESCE(SUM(CASE WHEN py.status = 'Pending' THEN py.amount ELSE 0 END), 0) as total_pending
+         FROM payments py
+         ${scopeSQL}`
       )
-      .get();
+      .get(...scopeParams);
 
     res.json({
       items,
@@ -2185,10 +2227,20 @@ app.patch('/api/notifications/:id/read', requireAuth, (req: AuthRequest, res) =>
   }
 });
 
+// -------------------- HEALTH & 404 --------------------
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, uptimeSeconds: Math.round(process.uptime()) });
+});
+
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API route not found.' });
+});
+
 // -------------------- SERVER & VITE SETUP --------------------
 
 async function startServer() {
-  const PORT = 3000;
+  const PORT = parsePositiveInt(process.env.PORT, 3000);
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {
@@ -2213,6 +2265,9 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`IronPeak Gym Management System listening on http://0.0.0.0:${PORT}`);
   });
+
+  const sessionCleanup = setInterval(purgeExpiredSessions, 60 * 60 * 1000);
+  sessionCleanup.unref();
 }
 
 startServer();

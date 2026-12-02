@@ -6,3 +6,12 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local SQLite database and WAL/SHM sidecars (created at runtime)
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Generated production bundle (created by `npm run build`)
+server.js

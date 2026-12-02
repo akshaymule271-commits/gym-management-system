@@ -81,6 +81,38 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [restoringSession, setRestoringSession] = useState(true);
+
+  // Restore the session from the persisted token on first load so refreshing
+  // the page no longer signs the user out.
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch<{ user: AuthUser }>('/api/auth/me')
+      .then((res) => {
+        if (!cancelled) setUser(res.user);
+      })
+      .catch(() => {
+        // No valid session; AuthView will be shown.
+      })
+      .finally(() => {
+        if (!cancelled) setRestoringSession(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // apiFetch clears the stored token and emits this event when the server
+  // rejects it (expired/revoked session), so the UI returns to the login form.
+  useEffect(() => {
+    const onAuthExpired = () => {
+      setUser(null);
+      setActiveTab('dashboard');
+      setUnreadCount(0);
+    };
+    window.addEventListener('ironpeak:auth-expired', onAuthExpired);
+    return () => window.removeEventListener('ironpeak:auth-expired', onAuthExpired);
+  }, []);
 
   const refreshUnreadCount = useCallback(async () => {
     if (!user) return;
@@ -109,6 +141,14 @@ export default function App() {
     setActiveTab('dashboard');
     setUnreadCount(0);
   };
+
+  if (restoringSession) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500">
+        Loading your workspace...
+      </div>
+    );
+  }
 
   if (!user) {
     return (
