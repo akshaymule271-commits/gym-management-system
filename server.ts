@@ -451,6 +451,15 @@ app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), (req, res) =>
     const todayAttendance = (
       db.prepare(`SELECT COUNT(*) as cnt FROM attendance WHERE date = ?`).get(today) as { cnt: number }
     ).cnt;
+    const currentlyInside = (db.prepare(`SELECT COUNT(*) as cnt FROM attendance WHERE check_out_time IS NULL`).get() as { cnt: number }).cnt;
+    const absentSince = (days: number) => (db.prepare(
+      `SELECT COUNT(*) as cnt FROM members m WHERE m.membership_status = 'Active'
+       AND (m.membership_end_date IS NULL OR m.membership_end_date >= ?)
+       AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.member_id = m.id AND a.date >= ?)`
+    ).get(today, addDaysISO(today, -days)) as { cnt: number }).cnt;
+    const absent7Days = absentSince(7);
+    const absent15Days = absentSince(15);
+    const absent30Days = absentSince(30);
 
     const paymentStats = db
       .prepare(
@@ -574,6 +583,12 @@ app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), (req, res) =>
         pendingMembers: counts.pendingMembers || 0,
         totalTrainers: trainerCount,
         todayAttendance,
+        presentToday: todayAttendance,
+        totalCheckInsToday: todayAttendance,
+        currentlyInside,
+        absent7Days,
+        absent15Days,
+        absent30Days,
         upcomingExpiryMembers: upcomingCount,
         regularAttendanceMembers: regularAttendance,
         inactiveMembers,
@@ -750,6 +765,12 @@ app.get('/api/dashboard/member', requireAuth, requireRole('member'), (req: AuthR
     const attendance = db
       .prepare(`SELECT * FROM attendance WHERE member_id = ? ORDER BY date DESC LIMIT 30`)
       .all(memberId);
+    const attendanceStats = db.prepare(
+      `SELECT COUNT(*) AS total_days,
+              SUM(CASE WHEN substr(date, 1, 7) = ? THEN 1 ELSE 0 END) AS month_days,
+              SUM(CASE WHEN date = ? THEN 1 ELSE 0 END) AS present_today
+       FROM attendance WHERE member_id = ?`
+    ).get(todayISO().slice(0, 7), todayISO(), memberId);
 
     const progress = db
       .prepare(`SELECT * FROM fitness_progress WHERE member_id = ? ORDER BY recorded_date ASC, id ASC`)
@@ -765,6 +786,7 @@ app.get('/api/dashboard/member', requireAuth, requireRole('member'), (req: AuthR
       workouts,
       diets,
       attendance,
+      attendanceStats,
       progress,
       notifications,
     });
@@ -889,6 +911,12 @@ app.get('/api/members/me/qr', requireAuth, (req: AuthRequest, res) => {
     res.status(404).json({ error: 'Member QR pass was not found.' });
     return;
   }
+  res.json(member);
+});
+
+app.get('/api/members/:id/qr', requireAuth, requireRole('admin'), (req, res) => {
+  const member = db.prepare(`SELECT m.id, m.member_code, m.qr_token, u.full_name FROM members m JOIN users u ON u.id = m.user_id WHERE m.id = ?`).get(Number(req.params.id));
+  if (!member) { res.status(404).json({ error: 'Member was not found.' }); return; }
   res.json(member);
 });
 
@@ -2207,7 +2235,7 @@ app.get('/api/attendance', requireAuth, (req: AuthRequest, res) => {
     const items = db
       .prepare(
         `SELECT a.*, u.full_name as member_name, m.member_code, tu.full_name as trainer_name,
-                CASE WHEN a.check_out_time IS NULL THEN NULL ELSE CAST((julianday(a.date || ' ' || a.check_out_time) - julianday(a.date || ' ' || a.check_in_time)) * 1440 AS INTEGER) END as duration_minutes
+                CASE WHEN a.check_out_time IS NULL THEN NULL ELSE CAST((julianday(COALESCE(a.check_out_date, a.date) || ' ' || a.check_out_time) - julianday(a.date || ' ' || a.check_in_time)) * 1440 AS INTEGER) END as duration_minutes
          FROM attendance a
          JOIN members m ON m.id = a.member_id
          JOIN users u ON u.id = m.user_id
@@ -2242,6 +2270,9 @@ app.get('/api/attendance', requireAuth, (req: AuthRequest, res) => {
             ? [today, req.user!.member_id ?? -1]
             : [today])
       ) as { cnt: number };
+    const insideScope = req.user!.role === 'trainer' ? 'AND m.trainer_id = ?' : req.user!.role === 'member' ? 'AND a.member_id = ?' : '';
+    const insideParams = req.user!.role === 'trainer' ? [req.user!.trainer_id ?? -1] : req.user!.role === 'member' ? [req.user!.member_id ?? -1] : [];
+    const insideRow = db.prepare(`SELECT COUNT(*) as cnt FROM attendance a JOIN members m ON m.id = a.member_id WHERE a.check_out_time IS NULL ${insideScope}`).get(...insideParams) as { cnt: number };
 
     let absentMembers: Array<Record<string, any>> = [];
     if (req.user!.role !== 'member') {
@@ -2249,7 +2280,7 @@ app.get('/api/attendance', requireAuth, (req: AuthRequest, res) => {
       const absentParams = req.user!.role === 'trainer' ? [today, req.user!.trainer_id ?? -1, today] : [today, today];
       absentMembers = db.prepare(
         `SELECT m.id, m.member_code, u.full_name FROM members m JOIN users u ON u.id = m.user_id
-         WHERE m.membership_status = 'Active' AND (m.membership_end_date IS NULL OR m.membership_end_date >= ?)
+       WHERE m.membership_status = 'Active' AND m.membership_end_date >= ?
          ${scope} AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.member_id = m.id AND a.date = ?)
          ORDER BY u.full_name`
       ).all(...absentParams) as Array<Record<string, any>>;
@@ -2259,6 +2290,8 @@ app.get('/api/attendance', requireAuth, (req: AuthRequest, res) => {
       items,
       monthlySummary,
       todayCount: todayRow.cnt,
+      totalCheckInsToday: todayRow.cnt,
+      currentlyInside: insideRow.cnt,
       absentMembers,
       month: monthFilter,
     });
@@ -2294,8 +2327,8 @@ app.post('/api/attendance/check-in', requireAuth, (req: AuthRequest, res) => {
       return;
     }
     const existing = db
-      .prepare(`SELECT id, check_in_time FROM attendance WHERE member_id = ? AND date = ?`)
-      .get(targetMemberId, today) as { id: number; check_in_time: string } | undefined;
+      .prepare(`SELECT id, check_in_time, date FROM attendance WHERE member_id = ? AND (date = ? OR check_out_time IS NULL) ORDER BY date DESC LIMIT 1`)
+      .get(targetMemberId, today) as { id: number; check_in_time: string; date: string } | undefined;
 
     if (existing) {
       res.status(409).json({
@@ -2309,6 +2342,7 @@ app.post('/api/attendance/check-in', requireAuth, (req: AuthRequest, res) => {
     const r = db
       .prepare(`INSERT INTO attendance (member_id, date, check_in_time, notes) VALUES (?, ?, ?, ?)`)
       .run(targetMemberId, today, checkInTime, notes);
+    if (exception) db.prepare(`INSERT INTO attendance_exceptions (member_id, attendance_id, admin_id, reason, kind) VALUES (?, ?, ?, ?, 'membership_access')`).run(targetMemberId, Number(r.lastInsertRowid), req.user!.id, String(req.body.exception_note).trim());
 
     res.status(201).json({ id: Number(r.lastInsertRowid), date: today, check_in_time: checkInTime });
   } catch (err: any) {
@@ -2350,7 +2384,7 @@ app.post('/api/attendance/qr-check-in', requireAuth, requireRole('admin', 'train
       res.status(403).json({ error: 'Membership is expired or inactive. An admin must grant and document an access exception.' });
       return;
     }
-    const existing = db.prepare(`SELECT check_in_time FROM attendance WHERE member_id = ? AND date = ?`).get(member.id, today) as { check_in_time: string } | undefined;
+    const existing = db.prepare(`SELECT check_in_time, date FROM attendance WHERE member_id = ? AND (date = ? OR check_out_time IS NULL) ORDER BY date DESC LIMIT 1`).get(member.id, today) as { check_in_time: string; date: string } | undefined;
     if (existing) {
       res.status(409).json({ error: `Attendance is already recorded for ${member.full_name} at ${existing.check_in_time}.` });
       return;
@@ -2358,6 +2392,7 @@ app.post('/api/attendance/qr-check-in', requireAuth, requireRole('admin', 'train
     const checkIn = nowTimeHHMM();
     const notes = exception ? `Admin access exception: ${String(req.body.exception_note).trim()}` : 'QR check-in';
     const result = db.prepare(`INSERT INTO attendance (member_id, date, check_in_time, notes) VALUES (?, ?, ?, ?)`).run(member.id, today, checkIn, notes);
+    if (exception) db.prepare(`INSERT INTO attendance_exceptions (member_id, attendance_id, admin_id, reason, kind) VALUES (?, ?, ?, ?, 'membership_access')`).run(member.id, Number(result.lastInsertRowid), req.user!.id, String(req.body.exception_note).trim());
     res.status(201).json({ id: Number(result.lastInsertRowid), member_name: member.full_name, member_code: member.member_code, date: today, check_in_time: checkIn, message: `Welcome, ${member.full_name}. Check-in successful.` });
   } catch (err: any) {
     if (String(err?.message || '').includes('UNIQUE')) {
@@ -2384,7 +2419,7 @@ app.post('/api/attendance/qr-check-out', requireAuth, requireRole('admin', 'trai
       return;
     }
     const today = todayISO();
-    const attendance = db.prepare(`SELECT id, check_in_time, check_out_time FROM attendance WHERE member_id = ? AND date = ?`).get(member.id, today) as { id: number; check_in_time: string; check_out_time: string | null } | undefined;
+    const attendance = db.prepare(`SELECT id, date, check_in_time, check_out_time FROM attendance WHERE member_id = ? AND check_out_time IS NULL ORDER BY date DESC LIMIT 1`).get(member.id) as { id: number; date: string; check_in_time: string; check_out_time: string | null } | undefined;
     if (!attendance) {
       res.status(404).json({ error: 'No check-in was recorded for this member today.' });
       return;
@@ -2394,8 +2429,8 @@ app.post('/api/attendance/qr-check-out', requireAuth, requireRole('admin', 'trai
       return;
     }
     const checkOut = nowTimeHHMM();
-    db.prepare(`UPDATE attendance SET check_out_time = ? WHERE id = ?`).run(checkOut, attendance.id);
-    const duration = Math.max(0, Math.round((new Date(`${today}T${checkOut}:00`).getTime() - new Date(`${today}T${attendance.check_in_time}:00`).getTime()) / 60000));
+    db.prepare(`UPDATE attendance SET check_out_time = ?, check_out_date = ? WHERE id = ?`).run(checkOut, today, attendance.id);
+    const duration = Math.max(0, Math.round((new Date(`${today}T${checkOut}:00`).getTime() - new Date(`${attendance.date}T${attendance.check_in_time}:00`).getTime()) / 60000));
     res.json({ member_name: member.full_name, member_code: member.member_code, date: today, check_out_time: checkOut, duration_minutes: duration, message: `${member.full_name} checked out after ${duration} minutes.` });
   } catch (err) {
     console.error('QR check-out error:', err);
@@ -2416,8 +2451,8 @@ app.post('/api/attendance/check-out', requireAuth, (req: AuthRequest, res) => {
 
     const today = todayISO();
     const existing = db
-      .prepare(`SELECT id, check_in_time, check_out_time FROM attendance WHERE member_id = ? AND date = ?`)
-      .get(targetMemberId, today) as { id: number; check_in_time: string; check_out_time: string | null } | undefined;
+      .prepare(`SELECT id, date, check_in_time, check_out_time FROM attendance WHERE member_id = ? AND check_out_time IS NULL ORDER BY date DESC LIMIT 1`)
+      .get(targetMemberId) as { id: number; date: string; check_in_time: string; check_out_time: string | null } | undefined;
 
     if (!existing) {
       res.status(404).json({ error: 'No active check-in found for today. Please check in first.' });
@@ -2429,13 +2464,80 @@ app.post('/api/attendance/check-out', requireAuth, (req: AuthRequest, res) => {
     }
 
     const checkOutTime = nowTimeHHMM();
-    db.prepare(`UPDATE attendance SET check_out_time = ? WHERE id = ?`).run(checkOutTime, existing.id);
-    const durationMinutes = Math.max(0, Math.round((new Date(`${today}T${checkOutTime}:00`).getTime() - new Date(`${today}T${existing.check_in_time}:00`).getTime()) / 60000));
+    db.prepare(`UPDATE attendance SET check_out_time = ?, check_out_date = ? WHERE id = ?`).run(checkOutTime, today, existing.id);
+    const durationMinutes = Math.max(0, Math.round((new Date(`${today}T${checkOutTime}:00`).getTime() - new Date(`${existing.date}T${existing.check_in_time}:00`).getTime()) / 60000));
     res.json({ date: today, check_out_time: checkOutTime, duration_minutes: durationMinutes });
   } catch (err) {
     console.error('Check-out error:', err);
     res.status(500).json({ error: 'Failed to record check-out.' });
   }
+});
+
+app.post('/api/attendance/scan', requireAuth, requireRole('admin', 'trainer'), (req: AuthRequest, res) => {
+  const memberCode = String(req.body?.member_code || '').trim().toUpperCase();
+  const qrToken = String(req.body?.qr_token || '').trim();
+  const action = String(req.body?.action || '');
+  if ((!memberCode && !qrToken) || !['check-in', 'check-out'].includes(action)) { res.status(400).json({ error: 'Enter a Gym ID or scan a member QR code, then choose check-in or check-out.' }); return; }
+  const member = db.prepare(`SELECT m.id, m.user_id, m.member_code, m.trainer_id, m.membership_status, m.membership_end_date, u.full_name FROM members m JOIN users u ON u.id = m.user_id WHERE ${qrToken ? 'm.qr_token = ?' : 'upper(m.member_code) = ?'}`).get(qrToken || memberCode) as { id: number; user_id: number; member_code: string; trainer_id: number | null; membership_status: string; membership_end_date: string | null; full_name: string } | undefined;
+  if (!member) { res.status(404).json({ error: 'No member matches that Gym ID.' }); return; }
+  if (req.user!.role === 'trainer' && member.trainer_id !== req.user!.trainer_id) { res.status(403).json({ error: 'You can only record attendance for assigned members.' }); return; }
+  const today = todayISO();
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    if (action === 'check-in') {
+      const eligible = member.membership_status === 'Active' && !!member.membership_end_date && member.membership_end_date >= today;
+      const reason = String(req.body?.exception_note || '').trim();
+      const exception = req.user!.role === 'admin' && req.body?.allow_exception === true && reason.length >= 4;
+      if (!eligible && !exception) throw Object.assign(new Error('Membership is expired or inactive. An admin must grant and document an attendance exception.'), { statusCode: 403 });
+      const existing = db.prepare(`SELECT id, check_in_time FROM attendance WHERE member_id = ? AND (date = ? OR check_out_time IS NULL) ORDER BY date DESC LIMIT 1`).get(member.id, today) as { id: number; check_in_time: string } | undefined;
+      if (existing) throw Object.assign(new Error(`An attendance session is already open or recorded today (${existing.check_in_time}).`), { statusCode: 409 });
+      const checkIn = nowTimeHHMM();
+      const notes = exception ? `Admin access exception: ${reason}` : 'Gym ID check-in';
+      const result = db.prepare(`INSERT INTO attendance (member_id, date, check_in_time, notes) VALUES (?, ?, ?, ?)`).run(member.id, today, checkIn, notes);
+      if (exception) db.prepare(`INSERT INTO attendance_exceptions (member_id, attendance_id, admin_id, reason, kind) VALUES (?, ?, ?, ?, 'membership_access')`).run(member.id, Number(result.lastInsertRowid), req.user!.id, reason);
+      db.exec('COMMIT');
+      res.status(201).json({ member_name: member.full_name, member_code: member.member_code, date: today, check_in_time: checkIn, message: `${member.full_name} checked in successfully.` });
+      return;
+    }
+    const attendance = db.prepare(`SELECT id, date, check_in_time FROM attendance WHERE member_id = ? AND check_out_time IS NULL ORDER BY date DESC LIMIT 1`).get(member.id) as { id: number; date: string; check_in_time: string } | undefined;
+    if (!attendance) throw Object.assign(new Error('No open check-in exists for this member.'), { statusCode: 409 });
+    const checkOut = nowTimeHHMM();
+    db.prepare(`UPDATE attendance SET check_out_time = ?, check_out_date = ? WHERE id = ? AND check_out_time IS NULL`).run(checkOut, today, attendance.id);
+    const duration = Math.max(0, Math.round((new Date(`${today}T${checkOut}:00`).getTime() - new Date(`${attendance.date}T${attendance.check_in_time}:00`).getTime()) / 60000));
+    db.exec('COMMIT');
+    res.json({ member_name: member.full_name, member_code: member.member_code, date: today, check_out_time: checkOut, duration_minutes: duration, message: `${member.full_name} checked out after ${duration} minutes.` });
+  } catch (err: any) {
+    try { db.exec('ROLLBACK'); } catch { /* transaction may already be closed */ }
+    res.status(err.statusCode || 500).json({ error: err.message || 'Unable to record attendance.' });
+  }
+});
+
+app.patch('/api/attendance/:id/correct', requireAuth, requireRole('admin'), (req: AuthRequest, res) => {
+  const id = Number(req.params.id); const checkOut = req.body?.check_out_time === '' || req.body?.check_out_time == null ? null : String(req.body.check_out_time);
+  const checkOutDate = checkOut ? String(req.body?.check_out_date || '') : null;
+  const reason = String(req.body?.reason || '').trim();
+  if ((checkOut && (!/^([01]\d|2[0-3]):[0-5]\d$/.test(checkOut) || !validISODate(checkOutDate) || checkOutDate! > todayISO())) || reason.length < 4) { res.status(400).json({ error: 'Provide a valid checkout date/time and a correction reason of at least 4 characters.' }); return; }
+  const record = db.prepare(`SELECT id, member_id, date, check_out_time FROM attendance WHERE id = ?`).get(id) as { id: number; member_id: number; date: string; check_out_time: string | null } | undefined;
+  if (!record) { res.status(404).json({ error: 'Attendance record not found.' }); return; }
+  const checkInTime = (db.prepare(`SELECT check_in_time FROM attendance WHERE id = ?`).get(id) as { check_in_time: string }).check_in_time;
+  if (checkOut && (checkOutDate! < record.date || (checkOutDate === record.date && timeToMinutes(checkOut) < timeToMinutes(checkInTime)))) { res.status(400).json({ error: 'Checkout cannot be earlier than the check-in date and time.' }); return; }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`UPDATE attendance SET check_out_time = ?, check_out_date = ? WHERE id = ?`).run(checkOut, checkOutDate, id);
+    db.prepare(`INSERT INTO attendance_exceptions (member_id, attendance_id, admin_id, reason, kind) VALUES (?, ?, ?, ?, 'attendance_correction')`).run(record.member_id, id, req.user!.id, `Checkout ${record.check_out_time || 'blank'} → ${checkOut ? `${checkOutDate} ${checkOut}` : 'blank'}: ${reason}`);
+    db.exec('COMMIT'); res.json({ ok: true });
+  } catch (err) { db.exec('ROLLBACK'); throw err; }
+});
+
+app.get('/api/attendance/exceptions', requireAuth, requireRole('admin'), (req, res) => {
+  const memberId = Number(req.query.memberId) || null;
+  const items = db.prepare(
+    `SELECT x.*, m.member_code, u.full_name AS member_name, admin.full_name AS admin_name
+     FROM attendance_exceptions x JOIN members m ON m.id = x.member_id JOIN users u ON u.id = m.user_id
+     JOIN users admin ON admin.id = x.admin_id ${memberId ? 'WHERE x.member_id = ?' : ''}
+     ORDER BY x.id DESC LIMIT 200`
+  ).all(...(memberId ? [memberId] : []));
+  res.json({ items });
 });
 
 // -------------------- FITNESS PROGRESS TRACKING --------------------
@@ -2548,6 +2650,192 @@ app.post('/api/progress', requireAuth, (req: AuthRequest, res) => {
 });
 
 // -------------------- NOTIFICATIONS --------------------
+
+// -------------------- STEAM BATH APPOINTMENTS --------------------
+
+type SteamSettings = {
+  id: number; operating_days: string; opens_at: string; closes_at: string;
+  duration_minutes: number; buffer_minutes: number; capacity: number;
+  cancellation_cutoff_hours: number; service_description: string;
+};
+
+function steamSettings(): SteamSettings {
+  return db.prepare(`SELECT * FROM steam_bath_settings WHERE id = 1`).get() as SteamSettings;
+}
+
+function timeToMinutes(value: string): number {
+  const match = /^(\d{2}):(\d{2})$/.exec(value);
+  if (!match) return NaN;
+  const hour = Number(match[1]); const minute = Number(match[2]);
+  return hour < 24 && minute < 60 ? hour * 60 + minute : NaN;
+}
+
+function validISODate(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function getSteamSlots(date: string, excludeAppointmentId?: number) {
+  const settings = steamSettings();
+  const day = new Date(`${date}T00:00:00Z`).getUTCDay();
+  const days = JSON.parse(settings.operating_days) as number[];
+  const open = timeToMinutes(settings.opens_at); const close = timeToMinutes(settings.closes_at);
+  const blocks = db.prepare(`SELECT starts_at, ends_at FROM steam_bath_blocks WHERE block_date = ?`).all(date) as Array<{ starts_at: string | null; ends_at: string | null }>;
+  const booked = db.prepare(
+    `SELECT confirmed_time FROM steam_bath_appointments WHERE confirmed_date = ? AND status = 'CONFIRMED' ${excludeAppointmentId ? 'AND id <> ?' : ''}`
+  ).all(...(excludeAppointmentId ? [date, excludeAppointmentId] : [date])) as Array<{ confirmed_time: string }>;
+  const result: Array<{ time: string; available: number; capacity: number }> = [];
+  if (!days.includes(day)) return result;
+  for (let start = open; start + settings.duration_minutes <= close; start += 15) {
+    if (date === todayISO() && start <= timeToMinutes(nowTimeHHMM())) continue;
+    const end = start + settings.duration_minutes;
+    if (blocks.some((b) => !b.starts_at || (start < timeToMinutes(b.ends_at!) && end > timeToMinutes(b.starts_at!)))) continue;
+    let occupied = 0;
+    for (const item of booked) {
+      const other = timeToMinutes(item.confirmed_time);
+      if (start < other + settings.duration_minutes + settings.buffer_minutes && end + settings.buffer_minutes > other) occupied++;
+    }
+    if (occupied < settings.capacity) {
+      result.push({ time: `${String(Math.floor(start / 60)).padStart(2, '0')}:${String(start % 60).padStart(2, '0')}`, available: settings.capacity - occupied, capacity: settings.capacity });
+    }
+  }
+  return result;
+}
+
+function notifyUser(userId: number, title: string, message: string): void {
+  db.prepare(`INSERT INTO notifications (user_id, title, message, category) VALUES (?, ?, ?, 'general')`).run(userId, title, message);
+}
+
+app.get('/api/steam-bath/settings', requireAuth, (req: AuthRequest, res) => {
+  if (req.user!.role === 'trainer') { res.status(403).json({ error: 'Steam bath appointments are available to members and admins.' }); return; }
+  res.json({ settings: steamSettings() });
+});
+
+app.patch('/api/steam-bath/settings', requireAuth, requireRole('admin'), (req: AuthRequest, res) => {
+  const { operating_days, opens_at, closes_at, duration_minutes, buffer_minutes, capacity, cancellation_cutoff_hours, service_description } = req.body ?? {};
+  const days = Array.isArray(operating_days) ? operating_days.map(Number) : [];
+  const opening = String(opens_at || ''); const closing = String(closes_at || '');
+  const duration = Number(duration_minutes); const buffer = Number(buffer_minutes); const seats = Number(capacity); const cutoff = Number(cancellation_cutoff_hours);
+  if (!days.length || days.some((d: number) => !Number.isInteger(d) || d < 0 || d > 6) || !Number.isInteger(duration) || duration < 5 || duration > 180 || !Number.isInteger(buffer) || buffer < 0 || buffer > 120 || !Number.isInteger(seats) || seats < 1 || seats > 100 || !Number.isInteger(cutoff) || cutoff < 0 || cutoff > 168 || !Number.isFinite(timeToMinutes(opening)) || !Number.isFinite(timeToMinutes(closing)) || timeToMinutes(opening) >= timeToMinutes(closing)) {
+    res.status(400).json({ error: 'Check operating days, hours, duration, buffer, capacity and cancellation cutoff.' }); return;
+  }
+  db.prepare(`UPDATE steam_bath_settings SET operating_days = ?, opens_at = ?, closes_at = ?, duration_minutes = ?, buffer_minutes = ?, capacity = ?, cancellation_cutoff_hours = ?, service_description = ? WHERE id = 1`)
+    .run(JSON.stringify([...new Set(days)]), opening, closing, duration, buffer, seats, cutoff, String(service_description || '').trim().slice(0, 1000));
+  res.json({ settings: steamSettings() });
+});
+
+app.get('/api/steam-bath/slots', requireAuth, (req: AuthRequest, res) => {
+  if (req.user!.role === 'trainer') { res.status(403).json({ error: 'Not permitted.' }); return; }
+  const date = String(req.query.date || '');
+  if (!validISODate(date) || date < todayISO()) { res.status(400).json({ error: 'Choose a valid date from today onward.' }); return; }
+  const requestedExcludeId = Number(req.query.excludeId);
+  const excludeId = req.user!.role === 'admin' && Number.isSafeInteger(requestedExcludeId) && requestedExcludeId > 0 ? requestedExcludeId : undefined;
+  res.json({ date, slots: getSteamSlots(date, excludeId), settings: steamSettings() });
+});
+
+app.get('/api/steam-bath/blocks', requireAuth, requireRole('admin'), (_req, res) => {
+  res.json({ items: db.prepare(`SELECT * FROM steam_bath_blocks ORDER BY block_date, starts_at`).all() });
+});
+
+app.post('/api/steam-bath/blocks', requireAuth, requireRole('admin'), (req: AuthRequest, res) => {
+  const date = String(req.body?.date || ''); const start = req.body?.starts_at ? String(req.body.starts_at) : null; const end = req.body?.ends_at ? String(req.body.ends_at) : null;
+  if (!validISODate(date) || (start && (!Number.isFinite(timeToMinutes(start)) || !Number.isFinite(timeToMinutes(end || '')) || timeToMinutes(start) >= timeToMinutes(end!))) || (!start && end)) {
+    res.status(400).json({ error: 'Provide a date and either a full-day block or a valid start and end time.' }); return;
+  }
+  const settings = steamSettings();
+  const confirmed = db.prepare(`SELECT confirmed_time FROM steam_bath_appointments WHERE confirmed_date = ? AND status = 'CONFIRMED'`).all(date) as Array<{ confirmed_time: string }>;
+  const overlaps = confirmed.some((appointment) => {
+    const appointmentStart = timeToMinutes(appointment.confirmed_time); const appointmentEnd = appointmentStart + settings.duration_minutes;
+    return !start || (timeToMinutes(start) < appointmentEnd && timeToMinutes(end!) > appointmentStart);
+  });
+  if (overlaps) { res.status(409).json({ error: 'This block overlaps a confirmed appointment. Reschedule or cancel it first.' }); return; }
+  const result = db.prepare(`INSERT INTO steam_bath_blocks (block_date, starts_at, ends_at, reason, created_by) VALUES (?, ?, ?, ?, ?)`)
+    .run(date, start, end, String(req.body?.reason || 'Unavailable').trim().slice(0, 300), req.user!.id);
+  res.status(201).json({ id: Number(result.lastInsertRowid) });
+});
+
+app.delete('/api/steam-bath/blocks/:id', requireAuth, requireRole('admin'), (req, res) => {
+  db.prepare(`DELETE FROM steam_bath_blocks WHERE id = ?`).run(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+app.get('/api/steam-bath/appointments', requireAuth, (req: AuthRequest, res) => {
+  if (req.user!.role === 'trainer') { res.status(403).json({ error: 'Not permitted.' }); return; }
+  const where = req.user!.role === 'admin' ? '' : 'WHERE a.member_id = ?';
+  const items = db.prepare(
+    `SELECT a.*, m.member_code, u.full_name AS member_name, u.phone AS member_phone
+     FROM steam_bath_appointments a JOIN members m ON m.id = a.member_id JOIN users u ON u.id = m.user_id
+     ${where} ORDER BY CASE a.status WHEN 'PENDING' THEN 0 ELSE 1 END, a.created_at DESC`
+  ).all(...(req.user!.role === 'admin' ? [] : [req.user!.member_id ?? -1]));
+  res.json({ items });
+});
+
+app.post('/api/steam-bath/appointments', requireAuth, requireRole('member'), (req: AuthRequest, res) => {
+  const date = String(req.body?.requested_date || ''); const time = String(req.body?.preferred_time || '');
+  if (!req.user!.member_id || !validISODate(date) || date < todayISO()) {
+    res.status(400).json({ error: 'Choose a currently available date and time slot.' }); return;
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (!getSteamSlots(date).some((slot) => slot.time === time)) { db.exec('ROLLBACK'); res.status(409).json({ error: 'That time is no longer available. Please choose another slot.' }); return; }
+    const result = db.prepare(`INSERT INTO steam_bath_appointments (member_id, requested_date, preferred_time, notes) VALUES (?, ?, ?, ?)`)
+      .run(req.user!.member_id, date, time, String(req.body?.notes || '').trim().slice(0, 1000));
+    const member = db.prepare(`SELECT member_code FROM members WHERE id = ?`).get(req.user!.member_id) as { member_code: string };
+    const admins = db.prepare(`SELECT id FROM users WHERE role = 'admin' AND is_active = 1`).all() as Array<{ id: number }>;
+    for (const admin of admins) notifyUser(admin.id, 'New steam bath request', `${req.user!.full_name} (${member.member_code}) requested ${date} at ${time}.`);
+    notifyUser(req.user!.id, 'Steam bath request received', `Your request for ${date} at ${time} is pending admin approval.`);
+    db.exec('COMMIT'); res.status(201).json({ id: Number(result.lastInsertRowid), status: 'PENDING' });
+  } catch (err) { try { db.exec('ROLLBACK'); } catch { /* already rolled back */ } throw err; }
+});
+
+app.patch('/api/steam-bath/appointments/:id', requireAuth, requireRole('admin'), (req: AuthRequest, res) => {
+  const id = Number(req.params.id); const status = String(req.body?.status || '');
+  const appointment = db.prepare(`SELECT a.*, m.user_id, u.full_name FROM steam_bath_appointments a JOIN members m ON m.id = a.member_id JOIN users u ON u.id = m.user_id WHERE a.id = ?`).get(id) as (Record<string, any> & { user_id: number; full_name: string }) | undefined;
+  if (!appointment) { res.status(404).json({ error: 'Appointment not found.' }); return; }
+  if (!['CONFIRMED', 'REJECTED', 'CANCELLED', 'COMPLETED'].includes(status)) { res.status(400).json({ error: 'Choose a valid appointment action.' }); return; }
+  if (!['PENDING', 'CONFIRMED'].includes(String(appointment.status)) || (status === 'REJECTED' && appointment.status !== 'PENDING') || (status === 'COMPLETED' && appointment.status !== 'CONFIRMED')) {
+    res.status(409).json({ error: `An appointment in ${String(appointment.status).toLowerCase()} status cannot be changed to ${status.toLowerCase()}.` }); return;
+  }
+  const remarks = String(req.body?.admin_remarks || '').trim().slice(0, 1000);
+  let confirmedDate = appointment.confirmed_date as string | null; let confirmedTime = appointment.confirmed_time as string | null;
+  if (status === 'CONFIRMED') {
+    confirmedDate = String(req.body?.confirmed_date || appointment.requested_date); confirmedTime = String(req.body?.confirmed_time || appointment.preferred_time);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!validISODate(confirmedDate) || confirmedDate < todayISO() || !getSteamSlots(confirmedDate, id).some((slot) => slot.time === confirmedTime)) throw new Error('That time is no longer available. Select another available slot.');
+      db.prepare(`UPDATE steam_bath_appointments SET status = ?, confirmed_date = ?, confirmed_time = ?, admin_remarks = ?, reviewed_by = ?, updated_at = datetime('now') WHERE id = ?`)
+        .run(status, confirmedDate, confirmedTime, remarks, req.user!.id, id);
+      db.exec('COMMIT');
+    } catch (err: any) {
+      db.exec('ROLLBACK');
+      res.status(err.message?.includes('no longer available') ? 409 : 500).json({ error: err.message || 'Unable to confirm appointment.' }); return;
+    }
+  } else {
+    db.prepare(`UPDATE steam_bath_appointments SET status = ?, admin_remarks = ?, reviewed_by = ?, updated_at = datetime('now') WHERE id = ?`)
+      .run(status, remarks, req.user!.id, id);
+  }
+  const message = status === 'CONFIRMED'
+    ? `Your ${steamSettings().duration_minutes}-minute steam bath appointment is confirmed for ${confirmedDate} at ${confirmedTime}. Please arrive five minutes early.`
+    : `Your steam bath appointment request is ${status.toLowerCase()}.${remarks ? ` Admin note: ${remarks}` : ''}`;
+  notifyUser(appointment.user_id, `Steam bath appointment ${status.toLowerCase()}`, message);
+  res.json({ ok: true, status, confirmed_date: confirmedDate, confirmed_time: confirmedTime });
+});
+
+app.post('/api/steam-bath/appointments/:id/cancel', requireAuth, requireRole('member'), (req: AuthRequest, res) => {
+  const appointment = db.prepare(`SELECT a.*, m.user_id FROM steam_bath_appointments a JOIN members m ON m.id = a.member_id WHERE a.id = ? AND a.member_id = ?`)
+    .get(Number(req.params.id), req.user!.member_id ?? -1) as (Record<string, any> & { user_id: number }) | undefined;
+  if (!appointment) { res.status(404).json({ error: 'Appointment not found.' }); return; }
+  if (!['PENDING', 'CONFIRMED'].includes(appointment.status)) { res.status(409).json({ error: 'This appointment can no longer be cancelled.' }); return; }
+  if (appointment.status === 'CONFIRMED' && appointment.confirmed_date && appointment.confirmed_time) {
+    const appointmentAt = new Date(`${appointment.confirmed_date}T${appointment.confirmed_time}:00`);
+    if ((appointmentAt.getTime() - Date.now()) / 3600000 < steamSettings().cancellation_cutoff_hours) { res.status(409).json({ error: `Cancel at least ${steamSettings().cancellation_cutoff_hours} hours before the appointment.` }); return; }
+  }
+  db.prepare(`UPDATE steam_bath_appointments SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?`).run(appointment.id);
+  const admins = db.prepare(`SELECT id FROM users WHERE role = 'admin' AND is_active = 1`).all() as Array<{ id: number }>;
+  for (const admin of admins) notifyUser(admin.id, 'Steam bath appointment cancelled', `${req.user!.full_name} cancelled appointment #${appointment.id}.`);
+  res.json({ ok: true });
+});
 
 app.get('/api/notifications', requireAuth, (req: AuthRequest, res) => {
   try {

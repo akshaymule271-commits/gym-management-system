@@ -181,6 +181,7 @@ export function initSchema(): void {
       date TEXT NOT NULL,
       check_in_time TEXT NOT NULL,
       check_out_time TEXT,
+      check_out_date TEXT,
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(member_id, date)
@@ -242,6 +243,59 @@ export function initSchema(): void {
       issued_at TEXT NOT NULL DEFAULT (datetime('now')),
       paid_at TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS attendance_exceptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+      attendance_id INTEGER REFERENCES attendance(id) ON DELETE SET NULL,
+      admin_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+      reason TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'membership_access',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_attendance_exceptions_member ON attendance_exceptions(member_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS steam_bath_settings (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      operating_days TEXT NOT NULL DEFAULT '[1,2,3,4,5,6]',
+      opens_at TEXT NOT NULL DEFAULT '06:00',
+      closes_at TEXT NOT NULL DEFAULT '21:00',
+      duration_minutes INTEGER NOT NULL DEFAULT 20 CHECK(duration_minutes BETWEEN 5 AND 180),
+      buffer_minutes INTEGER NOT NULL DEFAULT 10 CHECK(buffer_minutes BETWEEN 0 AND 120),
+      capacity INTEGER NOT NULL DEFAULT 1 CHECK(capacity BETWEEN 1 AND 100),
+      cancellation_cutoff_hours INTEGER NOT NULL DEFAULT 4 CHECK(cancellation_cutoff_hours BETWEEN 0 AND 168),
+      service_description TEXT NOT NULL DEFAULT 'Private steam bath sessions. Please arrive five minutes before your appointment.'
+    );
+    INSERT OR IGNORE INTO steam_bath_settings (id) VALUES (1);
+
+    CREATE TABLE IF NOT EXISTS steam_bath_blocks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      block_date TEXT NOT NULL,
+      starts_at TEXT,
+      ends_at TEXT,
+      reason TEXT NOT NULL DEFAULT 'Unavailable',
+      created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      CHECK((starts_at IS NULL AND ends_at IS NULL) OR (starts_at IS NOT NULL AND ends_at IS NOT NULL AND starts_at < ends_at))
+    );
+    CREATE INDEX IF NOT EXISTS idx_steam_bath_blocks_date ON steam_bath_blocks(block_date);
+
+    CREATE TABLE IF NOT EXISTS steam_bath_appointments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+      requested_date TEXT NOT NULL,
+      preferred_time TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING','CONFIRMED','REJECTED','CANCELLED','COMPLETED')),
+      confirmed_date TEXT,
+      confirmed_time TEXT,
+      admin_remarks TEXT NOT NULL DEFAULT '',
+      reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_steam_bath_appointments_member ON steam_bath_appointments(member_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_steam_bath_appointments_slot ON steam_bath_appointments(confirmed_date, confirmed_time, status);
   `);
 
   const memberColumns = db.prepare(`PRAGMA table_info(members)`).all() as Array<{ name: string }>;
@@ -252,6 +306,10 @@ export function initSchema(): void {
   const updateQrToken = db.prepare(`UPDATE members SET qr_token = ? WHERE id = ?`);
   for (const member of missingQrTokens) updateQrToken.run(crypto.randomUUID(), member.id);
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_members_qr_token ON members(qr_token) WHERE qr_token IS NOT NULL`);
+  const attendanceColumns = db.prepare(`PRAGMA table_info(attendance)`).all() as Array<{ name: string }>;
+  if (!attendanceColumns.some((column) => column.name === 'check_out_date')) {
+    db.exec(`ALTER TABLE attendance ADD COLUMN check_out_date TEXT`);
+  }
   const planColumns = db.prepare(`PRAGMA table_info(membership_plans)`).all() as Array<{ name: string }>;
   if (!planColumns.some((column) => column.name === 'description')) {
     db.exec(`ALTER TABLE membership_plans ADD COLUMN description TEXT NOT NULL DEFAULT ''`);

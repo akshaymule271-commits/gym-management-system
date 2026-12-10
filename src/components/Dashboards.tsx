@@ -178,6 +178,11 @@ function AdminDashboardLegacy({ onNavigate }: { onNavigate: (tab: string) => voi
           <div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.totalTrainers}</div>
           <div className="mt-1 text-xs text-slate-600">Active trainers</div>
         </div>
+        <div className="rounded-lg border border-slate-200 bg-white p-4"><div className="text-xs text-slate-500">Currently Inside</div><div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.currentlyInside}</div><div className="mt-1 text-xs text-slate-600">Open attendance sessions</div></div>
+        <div className="rounded-lg border border-slate-200 bg-white p-4"><div className="text-xs text-slate-500">Regular Attendance</div><div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.regularAttendanceMembers}</div><div className="mt-1 text-xs text-slate-600">12+ days in last 30</div></div>
+        <div className="rounded-lg border border-slate-200 bg-white p-4"><div className="text-xs text-slate-500">Absent 7+ Days</div><div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.absent7Days}</div><div className="mt-1 text-xs text-slate-600">Active memberships</div></div>
+        <div className="rounded-lg border border-slate-200 bg-white p-4"><div className="text-xs text-slate-500">Absent 15+ Days</div><div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.absent15Days}</div><div className="mt-1 text-xs text-slate-600">Active memberships</div></div>
+        <div className="rounded-lg border border-slate-200 bg-white p-4"><div className="text-xs text-slate-500">Inactive 30+ Days</div><div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.absent30Days}</div><div className="mt-1 text-xs text-slate-600">No recorded visits</div></div>
       </div>
 
       {/* Charts Row */}
@@ -498,6 +503,7 @@ export function MemberDashboard({ onNavigate }: { onNavigate: (tab: string) => v
     workouts: WorkoutPlan[];
     diets: DietPlan[];
     attendance: AttendanceRecord[];
+    attendanceStats: { total_days: number; month_days: number; present_today: number };
     progress: FitnessProgressRecord[];
     notifications: NotificationItem[];
   } | null>(null);
@@ -535,7 +541,7 @@ export function MemberDashboard({ onNavigate }: { onNavigate: (tab: string) => v
       </div>
 
       {/* Summary Grid */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
         <div className="rounded-lg border border-slate-200 bg-white p-4">
           <div className="text-xs text-slate-500">Current Plan</div>
           <div className="mt-1 font-display text-lg font-bold text-slate-900">
@@ -570,6 +576,11 @@ export function MemberDashboard({ onNavigate }: { onNavigate: (tab: string) => v
             {latestProgress ? `BMI ${latestProgress.bmi}` : 'No measurement yet'}
           </div>
         </div>
+        <button type="button" onClick={() => onNavigate('attendance')} className="rounded-lg border border-slate-200 bg-white p-4 text-left hover:border-blue-300">
+          <div className="text-xs text-slate-500">Attendance</div>
+          <div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{data.attendanceStats?.total_days || 0}</div>
+          <div className="mt-1 text-xs text-slate-500">Total days · {data.attendanceStats?.month_days || 0} this month · {data.attendanceStats?.present_today ? 'Present today' : 'Not checked in today'}</div>
+        </button>
       </div>
 
       {/* Progress Charts */}

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, Search, Pencil, Trash2, RefreshCw, UserCheck, X } from 'lucide-react';
+import { Plus, Search, Pencil, Trash2, RefreshCw, UserCheck, X, QrCode } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { MemberRecord, MembershipPlan, TrainerRecord, UserRole } from '../types/gym';
 import { StatusText } from './StatusText';
@@ -26,6 +26,7 @@ export function MembersModule({ role }: { role: UserRole }) {
   const [editingMember, setEditingMember] = useState<MemberRecord | null>(null);
   const [renewMember, setRenewMember] = useState<MemberRecord | null>(null);
   const [assignTrainerMember, setAssignTrainerMember] = useState<MemberRecord | null>(null);
+  const [memberQr, setMemberQr] = useState<{ member_code: string; full_name: string; image: string } | null>(null);
   const [selectedPlanId, setSelectedPlanId] = useState<string>('');
   const [renewPaymentMethod, setRenewPaymentMethod] = useState<'Cash' | 'UPI' | 'Card'>('Cash');
   const [renewTransactionId, setRenewTransactionId] = useState('');
@@ -210,6 +211,16 @@ export function MembersModule({ role }: { role: UserRole }) {
     }
   };
 
+  const showMemberQr = async (member: MemberRecord) => {
+    setError('');
+    try {
+      const result = await apiFetch<{ member_code: string; full_name: string; qr_token: string }>(`/api/members/${member.id}/qr`);
+      const qr = await import('qrcode');
+      const image = await qr.toDataURL(result.qr_token, { width: 300, margin: 2, errorCorrectionLevel: 'M' });
+      setMemberQr({ member_code: result.member_code, full_name: result.full_name, image });
+    } catch (err: any) { setError(err.message || 'Unable to load member QR pass.'); }
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -355,6 +366,7 @@ export function MembersModule({ role }: { role: UserRole }) {
                   {role === 'admin' && (
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex items-center justify-end gap-1">
+                        <button type="button" title="View member QR code" onClick={() => void showMemberQr(m)} className="rounded p-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900"><QrCode className="h-4 w-4" /></button>
                         <button
                           type="button"
                           title="Assign Trainer"
@@ -734,6 +746,7 @@ export function MembersModule({ role }: { role: UserRole }) {
           </div>
         </div>
       )}
+      {memberQr && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"><div className="w-full max-w-sm rounded-lg bg-white p-6 text-center shadow-xl"><div className="flex justify-end"><button type="button" onClick={() => setMemberQr(null)} aria-label="Close QR code" className="rounded p-1 text-slate-500 hover:bg-slate-100"><X className="h-4 w-4" /></button></div><h3 className="font-semibold text-slate-900">{memberQr.full_name}</h3><p className="text-xs text-slate-500">{memberQr.member_code}</p><img src={memberQr.image} alt={`QR code for ${memberQr.member_code}`} className="mx-auto mt-4 h-60 w-60" /><a href={memberQr.image} download={`ironpeak-${memberQr.member_code}-qr.png`} className="mt-4 inline-flex rounded-md bg-slate-900 px-4 py-2 text-sm text-white">Download QR code</a></div></div>}
     </div>
   );
 }
