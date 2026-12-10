@@ -109,6 +109,26 @@ export function NotificationsModule({ onUnreadChange }: { onUnreadChange?: (coun
   );
 }
 
+function MemberQrPass() {
+  const [pass, setPass] = useState<{ member_code: string; qr_token: string; image: string; plan_name: string | null; membership_start_date: string | null; membership_end_date: string | null; membership_status: string; payment_status: string; last_renewal_date: string | null } | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let mounted = true;
+    apiFetch<Omit<NonNullable<typeof pass>, 'image'> & { member_code: string; qr_token: string }>('/api/members/me/qr')
+      .then(async (result) => {
+        const qr = await import('qrcode');
+        const image = await qr.toDataURL(result.qr_token, { width: 240, margin: 2, errorCorrectionLevel: 'M' });
+        if (mounted) setPass({ ...result, image });
+      })
+      .catch((err) => { if (mounted) setError(err.message || 'Unable to load member QR pass.'); });
+    return () => { mounted = false; };
+  }, []);
+  return <section className="flex flex-col items-center gap-4 rounded-lg border border-blue-200 bg-gradient-to-br from-blue-50 to-white p-6 text-center sm:flex-row sm:text-left">
+    <div className="shrink-0 rounded-lg border border-slate-200 bg-white p-2 shadow-sm">{pass ? <img src={pass.image} alt={`Secure gym access QR pass for ${pass.member_code}`} className="h-40 w-40" /> : <div className="grid h-40 w-40 place-items-center text-xs text-slate-500">{error || 'Loading QR pass…'}</div>}</div>
+    <div className="min-w-0 flex-1"><h3 className="text-base font-semibold text-slate-900">Your Gym Access Pass</h3><p className="mt-1 text-sm text-slate-600">Show this QR code to staff to record your check-in or check-out.</p>{pass && <><p className="mt-3 font-mono-tabular text-sm font-semibold text-slate-800">Member ID: {pass.member_code}</p><dl className="mt-3 grid grid-cols-2 gap-x-5 gap-y-2 text-xs"><div><dt className="text-slate-500">Plan</dt><dd className="font-medium text-slate-800">{pass.plan_name || 'No plan assigned'}</dd></div><div><dt className="text-slate-500">Membership status</dt><dd className="font-medium text-slate-800">{pass.membership_status}</dd></div><div><dt className="text-slate-500">Start date</dt><dd className="font-medium text-slate-800">{pass.membership_start_date || '—'}</dd></div><div><dt className="text-slate-500">Expiry date</dt><dd className="font-medium text-slate-800">{pass.membership_end_date || '—'}</dd></div><div><dt className="text-slate-500">Payment status</dt><dd className="font-medium text-slate-800">{pass.payment_status}</dd></div><div><dt className="text-slate-500">Last renewal</dt><dd className="font-medium text-slate-800">{pass.last_renewal_date || 'Never'}</dd></div></dl></>}{error && <p className="mt-2 text-xs text-red-700">{error}</p>}</div>
+  </section>;
+}
+
 export function ProfileSettingsModule({
   user,
   onUserUpdated,
@@ -210,6 +230,8 @@ export function ProfileSettingsModule({
           Update your contact information, role profile, and account password
         </p>
       </div>
+
+      {user.role === 'member' && <MemberQrPass />}
 
       {error && (
         <div className="rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">

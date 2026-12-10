@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, Pencil, Trash2, Check, X } from 'lucide-react';
+import { Plus, Pencil, Trash2, Check, X, Power } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { MembershipPlan, UserRole } from '../types/gym';
 
@@ -10,7 +10,7 @@ export function PlansModule({ role }: { role: UserRole }) {
   const [notice, setNotice] = useState('');
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState<MembershipPlan | null>(null);
-  const [form, setForm] = useState({ name: '', duration_days: '30', price: '59', benefits: '' });
+  const [form, setForm] = useState({ name: '', duration_days: '30', price: '59', benefits: '', description: '' });
 
   const loadPlans = useCallback(async () => {
     setLoading(true);
@@ -31,7 +31,7 @@ export function PlansModule({ role }: { role: UserRole }) {
 
   const openAdd = () => {
     setEditing(null);
-    setForm({ name: '', duration_days: '30', price: '59', benefits: '' });
+    setForm({ name: '', duration_days: '30', price: '59', benefits: '', description: '' });
     setShowModal(true);
   };
 
@@ -42,6 +42,7 @@ export function PlansModule({ role }: { role: UserRole }) {
       duration_days: String(p.duration_days),
       price: String(p.price),
       benefits: p.benefits,
+      description: p.description || '',
     });
     setShowModal(true);
   };
@@ -59,6 +60,7 @@ export function PlansModule({ role }: { role: UserRole }) {
             duration_days: Number(form.duration_days),
             price: Number(form.price),
             benefits: form.benefits,
+            description: form.description,
           }),
         });
         setNotice(`Updated plan "${form.name}".`);
@@ -70,6 +72,7 @@ export function PlansModule({ role }: { role: UserRole }) {
             duration_days: Number(form.duration_days),
             price: Number(form.price),
             benefits: form.benefits,
+            description: form.description,
           }),
         });
         setNotice(`Created plan "${form.name}".`);
@@ -90,6 +93,17 @@ export function PlansModule({ role }: { role: UserRole }) {
       loadPlans();
     } catch (err: any) {
       setError(err.message || 'Failed to delete plan.');
+    }
+  };
+
+  const togglePlan = async (p: MembershipPlan) => {
+    setError('');
+    try {
+      await apiFetch(`/api/plans/${p.id}`, { method: 'PATCH', body: JSON.stringify({ is_active: p.is_active ? 0 : 1 }) });
+      setNotice(`${p.name} plan ${p.is_active ? 'deactivated' : 'activated'}.`);
+      loadPlans();
+    } catch (err: any) {
+      setError(err.message || 'Unable to update plan status.');
     }
   };
 
@@ -146,9 +160,13 @@ export function PlansModule({ role }: { role: UserRole }) {
                       <div className="mt-0.5 text-xs text-slate-500 tabular-nums">
                         {p.duration_days} days · {p.active_subscribers} active
                       </div>
+                      <div className={`mt-1 text-xs font-medium ${p.is_active ? 'text-emerald-700' : 'text-slate-500'}`}>{p.is_active ? 'Available' : 'Inactive'}</div>
                     </div>
                     {role === 'admin' && (
                       <div className="flex items-center gap-1">
+                        <button type="button" onClick={() => togglePlan(p)} className="rounded p-1 text-slate-500 hover:bg-slate-100" title={p.is_active ? 'Deactivate plan' : 'Activate plan'} aria-label={p.is_active ? `Deactivate ${p.name}` : `Activate ${p.name}`}>
+                          <Power className={`h-3.5 w-3.5 ${p.is_active ? 'text-emerald-700' : ''}`} />
+                        </button>
                         <button
                           type="button"
                           onClick={() => openEdit(p)}
@@ -175,6 +193,7 @@ export function PlansModule({ role }: { role: UserRole }) {
                     </span>
                     <span className="text-xs text-slate-500">/ {p.duration_days} days</span>
                   </div>
+                  {p.description && <p className="mt-3 text-xs text-slate-600">{p.description}</p>}
 
                   <ul className="mt-4 space-y-2 text-xs text-slate-700">
                     {benefitList.map((b, i) => (
@@ -242,6 +261,10 @@ export function PlansModule({ role }: { role: UserRole }) {
                     className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-slate-900 focus:outline-none"
                   />
                 </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Description</label>
+                <textarea rows={2} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Who this plan is for and what's included" className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none" />
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">

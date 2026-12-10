@@ -4,7 +4,6 @@ import path from 'node:path';
 import fs from 'node:fs';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-
 const DB_PATH = process.env.DB_PATH
   ? path.resolve(process.env.DB_PATH)
   : path.join(DATA_DIR, 'ironpeak_gym.db');
@@ -12,7 +11,6 @@ const DB_DIR = path.dirname(DB_PATH);
 if (!fs.existsSync(DB_DIR)) {
   fs.mkdirSync(DB_DIR, { recursive: true });
 }
-
 export const db = new DatabaseSync(DB_PATH);
 
 db.exec('PRAGMA journal_mode = WAL;');
@@ -123,6 +121,7 @@ export function initSchema(): void {
       plan_id INTEGER REFERENCES membership_plans(id) ON DELETE SET NULL,
       membership_start_date TEXT,
       membership_end_date TEXT,
+      qr_token TEXT UNIQUE,
       membership_status TEXT NOT NULL DEFAULT 'Pending' CHECK(membership_status IN ('Active', 'Expired', 'Pending')),
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -211,12 +210,63 @@ export function initSchema(): void {
       is_read INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS membership_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+      plan_id INTEGER REFERENCES membership_plans(id) ON DELETE SET NULL,
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      renewal_date TEXT NOT NULL DEFAULT (date('now')),
+      payment_id INTEGER REFERENCES payments(id) ON DELETE SET NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS membership_reminder_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+      membership_end_date TEXT NOT NULL,
+      days_before INTEGER NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(member_id, membership_end_date, days_before)
+    );
+
+    CREATE TABLE IF NOT EXISTS fines (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+      amount REAL NOT NULL CHECK(amount > 0),
+      reason TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending', 'Paid', 'Waived')),
+      issued_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      issued_at TEXT NOT NULL DEFAULT (datetime('now')),
+      paid_at TEXT
+    );
+  `);
+
+  const memberColumns = db.prepare(`PRAGMA table_info(members)`).all() as Array<{ name: string }>;
+  if (!memberColumns.some((column) => column.name === 'qr_token')) {
+    db.exec(`ALTER TABLE members ADD COLUMN qr_token TEXT`);
+  }
+  const missingQrTokens = db.prepare(`SELECT id FROM members WHERE qr_token IS NULL OR qr_token = ''`).all() as Array<{ id: number }>;
+  const updateQrToken = db.prepare(`UPDATE members SET qr_token = ? WHERE id = ?`);
+  for (const member of missingQrTokens) updateQrToken.run(crypto.randomUUID(), member.id);
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_members_qr_token ON members(qr_token) WHERE qr_token IS NOT NULL`);
+  const planColumns = db.prepare(`PRAGMA table_info(membership_plans)`).all() as Array<{ name: string }>;
+  if (!planColumns.some((column) => column.name === 'description')) {
+    db.exec(`ALTER TABLE membership_plans ADD COLUMN description TEXT NOT NULL DEFAULT ''`);
+  }
+  db.exec(`
+    INSERT INTO membership_history (member_id, plan_id, start_date, end_date, renewal_date)
+    SELECT m.id, m.plan_id, m.membership_start_date, m.membership_end_date, m.membership_start_date
+    FROM members m
+    WHERE m.plan_id IS NOT NULL AND m.membership_start_date IS NOT NULL AND m.membership_end_date IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM membership_history h WHERE h.member_id = m.id)
   `);
 }
 
 export function syncMembershipStatusesAndNotify(): void {
   const today = todayISO();
-  const in7Days = addDaysISO(today, 7);
 
   // Mark Active memberships whose end_date < today as Expired
   const expiredMembers = db
@@ -230,47 +280,52 @@ export function syncMembershipStatusesAndNotify(): void {
 
   for (const m of expiredMembers) {
     db.prepare(`UPDATE members SET membership_status = 'Expired' WHERE id = ?`).run(m.id);
-    const title = 'Membership Expired';
-    const exists = db
-      .prepare(`SELECT id FROM notifications WHERE user_id = ? AND title = ? AND date(created_at) = date('now')`)
-      .get(m.user_id, title);
-    if (!exists) {
-      db.prepare(
-        `INSERT INTO notifications (user_id, title, message, category) VALUES (?, ?, ?, 'membership')`
-      ).run(
-        m.user_id,
-        title,
-        `Your gym membership expired on ${m.membership_end_date}. Please contact the front desk or renew your plan to continue access.`
-      );
-    }
+    db.prepare(
+      `INSERT INTO notifications (user_id, title, message, category)
+       SELECT ?, 'Membership Expired', ?, 'membership'
+       WHERE NOT EXISTS (SELECT 1 FROM notifications WHERE user_id = ? AND title = 'Membership Expired' AND message = ?)`
+    ).run(
+      m.user_id,
+      `Your gym membership expired on ${m.membership_end_date}. Please renew to continue access.`,
+      m.user_id,
+      `Your gym membership expired on ${m.membership_end_date}. Please renew to continue access.`
+    );
   }
 
-  // Notify members whose membership expires within the next 7 days
-  const expiringSoon = db
+  const dueReminders = db
     .prepare(
-      `SELECT m.id, m.user_id, m.membership_end_date, p.name as plan_name
+      `SELECT m.id, m.user_id, m.member_code, u.full_name, m.membership_end_date, p.name as plan_name,
+              CAST(julianday(m.membership_end_date) - julianday(?) AS INTEGER) as days_left
        FROM members m
+       JOIN users u ON u.id = m.user_id
        LEFT JOIN membership_plans p ON p.id = m.plan_id
        WHERE m.membership_status = 'Active'
          AND m.membership_end_date IS NOT NULL
-         AND m.membership_end_date >= ?
-         AND m.membership_end_date <= ?`
+         AND CAST(julianday(m.membership_end_date) - julianday(?) AS INTEGER) IN (7, 3, 1, 0)`
     )
-    .all(today, in7Days) as Array<{ id: number; user_id: number; membership_end_date: string; plan_name: string | null }>;
+    .all(today, today) as Array<{ id: number; user_id: number; member_code: string; full_name: string; membership_end_date: string; plan_name: string | null; days_left: number }>;
 
-  for (const m of expiringSoon) {
-    const title = 'Membership Expiring Soon';
-    const exists = db
-      .prepare(`SELECT id FROM notifications WHERE user_id = ? AND title = ? AND created_at >= datetime('now', '-7 days')`)
-      .get(m.user_id, title);
-    if (!exists) {
-      db.prepare(
-        `INSERT INTO notifications (user_id, title, message, category) VALUES (?, ?, ?, 'membership')`
-      ).run(
-        m.user_id,
-        title,
-        `Your ${m.plan_name ?? 'gym'} membership expires on ${m.membership_end_date}. Renew early to avoid interruption.`
-      );
+  const logReminder = db.prepare(
+    `INSERT OR IGNORE INTO membership_reminder_logs (member_id, membership_end_date, days_before) VALUES (?, ?, ?)`
+  );
+  const addReminder = db.prepare(
+    `INSERT INTO notifications (user_id, title, message, category) VALUES (?, ?, ?, 'membership')`
+  );
+  const admins = db.prepare(`SELECT id FROM users WHERE role = 'admin' AND is_active = 1`).all() as Array<{ id: number }>;
+  for (const m of dueReminders) {
+    const label = m.days_left === 0 ? 'today' : `in ${m.days_left} day${m.days_left === 1 ? '' : 's'}`;
+    const title = m.days_left === 0 ? 'Membership Expires Today' : `Membership Expires in ${m.days_left} Days`;
+    const message = `Your ${m.plan_name ?? 'gym'} membership expires ${label} (${m.membership_end_date}). Please renew to avoid an interruption.`;
+    const inserted = logReminder.run(m.id, m.membership_end_date, m.days_left);
+    if (inserted.changes) {
+      addReminder.run(m.user_id, title, message);
+      for (const admin of admins) {
+        addReminder.run(
+          admin.id,
+          `${title}: ${m.plan_name ?? 'Membership'}`,
+          `${m.full_name} (${m.member_code}) expires ${label} on ${m.membership_end_date}.`,
+        );
+      }
     }
   }
 }
@@ -501,8 +556,8 @@ export function seedDatabaseIfEmpty(): void {
   ];
 
   const insertMember = db.prepare(
-    `INSERT INTO members (user_id, member_code, age, gender, address, joining_date, trainer_id, plan_id, membership_start_date, membership_end_date, membership_status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO members (user_id, member_code, age, gender, address, joining_date, trainer_id, plan_id, membership_start_date, membership_end_date, qr_token, membership_status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
 
   const memberIds: number[] = [];
@@ -530,6 +585,7 @@ export function seedDatabaseIfEmpty(): void {
       m.planId,
       m.start,
       m.end,
+      crypto.randomUUID(),
       m.status
     );
     memberUserIds.push(uid);
@@ -630,6 +686,14 @@ export function seedDatabaseIfEmpty(): void {
   insertNotif.run(memberUserIds[0], 'New Workout Plan Assigned', 'Coach Elena Jenkins assigned "Upper Body Push & Pull" to your weekly schedule.', 'workout', 0);
   insertNotif.run(memberUserIds[0], 'Diet Plan Updated', 'Coach Elena Jenkins updated your Breakfast, Lunch, Snacks, and Dinner targets.', 'diet', 0);
   insertNotif.run(memberUserIds[4], 'Payment Pending Verification', 'Your UPI payment of $159.00 (UPI-882104) is awaiting admin confirmation.', 'payment', 0);
+
+  db.exec(`
+    INSERT INTO membership_history (member_id, plan_id, start_date, end_date, renewal_date)
+    SELECT m.id, m.plan_id, m.membership_start_date, m.membership_end_date, m.membership_start_date
+    FROM members m
+    WHERE m.plan_id IS NOT NULL AND m.membership_start_date IS NOT NULL AND m.membership_end_date IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM membership_history h WHERE h.member_id = m.id)
+  `);
 
   syncMembershipStatusesAndNotify();
 }

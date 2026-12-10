@@ -27,6 +27,8 @@ export function MembersModule({ role }: { role: UserRole }) {
   const [renewMember, setRenewMember] = useState<MemberRecord | null>(null);
   const [assignTrainerMember, setAssignTrainerMember] = useState<MemberRecord | null>(null);
   const [selectedPlanId, setSelectedPlanId] = useState<string>('');
+  const [renewPaymentMethod, setRenewPaymentMethod] = useState<'Cash' | 'UPI' | 'Card'>('Cash');
+  const [renewTransactionId, setRenewTransactionId] = useState('');
   const [selectedTrainerId, setSelectedTrainerId] = useState<string>('');
 
   // Form fields
@@ -116,7 +118,7 @@ export function MembersModule({ role }: { role: UserRole }) {
       joining_date: m.joining_date,
       trainer_id: m.trainer_id ? String(m.trainer_id) : '',
       plan_id: m.plan_id ? String(m.plan_id) : '',
-      membership_status: m.membership_status,
+      membership_status: m.membership_status === 'Expiring Soon' ? 'Active' : m.membership_status === 'Pending Renewal' ? 'Pending' : m.membership_status,
     });
     setShowFormModal(true);
   };
@@ -180,9 +182,10 @@ export function MembersModule({ role }: { role: UserRole }) {
     try {
       const res = await apiFetch<{ end_date: string }>(`/api/members/${renewMember.id}/renew`, {
         method: 'POST',
-        body: JSON.stringify({ plan_id: Number(selectedPlanId) }),
+        body: JSON.stringify({ plan_id: Number(selectedPlanId), payment_method: renewPaymentMethod, transaction_id: renewTransactionId }),
       });
-      setNotice(`Membership for ${renewMember.full_name} renewed through ${res.end_date}.`);
+      setNotice(`Membership for ${renewMember.full_name} renewed through ${res.end_date}. Payment is pending confirmation.`);
+      setRenewTransactionId('');
       setRenewMember(null);
       loadMembers();
     } catch (err: any) {
@@ -259,7 +262,7 @@ export function MembersModule({ role }: { role: UserRole }) {
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1 rounded-md bg-slate-100 p-1">
-            {['', 'Active', 'Expired', 'Pending'].map((st) => (
+            {['', 'Active', 'Expiring Soon', 'Expired', 'Pending Renewal'].map((st) => (
               <button
                 key={st || 'All'}
                 type="button"
@@ -338,8 +341,12 @@ export function MembersModule({ role }: { role: UserRole }) {
                   <td className="px-4 py-3">
                     <div className="font-medium text-slate-900">{m.plan_name || 'No Plan'}</div>
                     <div className="font-mono-tabular text-xs text-slate-500">
-                      {m.membership_end_date ? `Ends ${m.membership_end_date}` : `Joined ${m.joining_date}`}
+                      {m.membership_start_date ? `Started ${m.membership_start_date}` : `Joined ${m.joining_date}`}
                     </div>
+                    <div className="font-mono-tabular text-xs text-slate-500">
+                      {m.membership_end_date ? `Expires ${m.membership_end_date}` : 'No expiry date'}
+                    </div>
+                    <div className="text-[11px] text-slate-500">Payment: {m.payment_status || 'Unpaid'} · Renewed: {m.last_renewal_date || 'Never'}</div>
                   </td>
                   <td className="px-4 py-3 text-slate-700">{m.trainer_name || 'Unassigned'}</td>
                   <td className="px-4 py-3">
@@ -367,6 +374,8 @@ export function MembersModule({ role }: { role: UserRole }) {
                             setSelectedPlanId(
                               m.plan_id ? String(m.plan_id) : plans[0] ? String(plans[0].id) : ''
                             );
+                            setRenewPaymentMethod('Cash');
+                            setRenewTransactionId('');
                           }}
                           className="rounded p-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
                         >
@@ -551,7 +560,7 @@ export function MembersModule({ role }: { role: UserRole }) {
                       className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
                     >
                       <option value="">Pending / No Plan</option>
-                      {plans.map((p) => (
+                      {plans.filter((p) => p.is_active).map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.name} (${p.price})
                         </option>
@@ -641,12 +650,16 @@ export function MembersModule({ role }: { role: UserRole }) {
                   onChange={(e) => setSelectedPlanId(e.target.value)}
                   className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
                 >
-                  {plans.map((p) => (
+                  {plans.filter((p) => p.is_active).map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name} — {p.duration_days} days (${p.price})
                     </option>
                   ))}
                 </select>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div><label className="block text-xs font-medium text-slate-700 mb-1">Payment Method</label><select value={renewPaymentMethod} onChange={(e) => setRenewPaymentMethod(e.target.value as 'Cash' | 'UPI' | 'Card')} className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm"><option>Cash</option><option>UPI</option><option>Card</option></select></div>
+                <div><label className="block text-xs font-medium text-slate-700 mb-1">Payment Reference</label><input required value={renewTransactionId} onChange={(e) => setRenewTransactionId(e.target.value)} className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm" /></div>
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button

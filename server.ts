@@ -28,6 +28,14 @@ import {
 initSchema();
 seedDatabaseIfEmpty();
 purgeExpiredSessions();
+syncMembershipStatusesAndNotify();
+setInterval(() => {
+  try {
+    syncMembershipStatusesAndNotify();
+  } catch (err) {
+    console.error('Scheduled membership reminders failed:', err);
+  }
+}, 60 * 60 * 1000);
 
 const app = express();
 app.disable('x-powered-by');
@@ -69,6 +77,35 @@ function parsePositiveInt(val: unknown, fallback: number): number {
   const n = Number(val);
   if (!Number.isFinite(n) || n <= 0) return fallback;
   return Math.floor(n);
+}
+
+function dashboardDateRange(query: express.Request['query']): { start: string; end: string; period: string } {
+  const today = todayISO();
+  const period = String(query.period || 'this_month');
+  const validDate = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+  if (period === 'custom') {
+    if (!validDate(query.startDate) || !validDate(query.endDate) || query.startDate > query.endDate) {
+      throw new Error('Choose a valid custom start and end date.');
+    }
+    return { start: query.startDate, end: query.endDate, period };
+  }
+  if (period === 'today') return { start: today, end: today, period };
+  if (period === 'this_week') return { start: addDaysISO(today, -6), end: today, period };
+  if (period === 'last_month') {
+    const monthStart = new Date(`${today.slice(0, 7)}-01T00:00:00Z`);
+    monthStart.setUTCMonth(monthStart.getUTCMonth() - 1);
+    const start = monthStart.toISOString().slice(0, 10);
+    const end = new Date(Date.UTC(monthStart.getUTCFullYear(), monthStart.getUTCMonth() + 1, 0)).toISOString().slice(0, 10);
+    return { start, end, period };
+  }
+  if (period === 'quarterly') {
+    const monthStart = new Date(`${today.slice(0, 7)}-01T00:00:00Z`);
+    monthStart.setUTCMonth(monthStart.getUTCMonth() - 2);
+    return { start: monthStart.toISOString().slice(0, 10), end: today, period };
+  }
+  if (period === 'yearly') return { start: `${today.slice(0, 4)}-01-01`, end: today, period };
+  if (period === 'this_month') return { start: `${today.slice(0, 7)}-01`, end: today, period };
+  throw new Error('Unsupported dashboard date range.');
 }
 
 function generateReceiptNumber(): string {
@@ -155,9 +192,9 @@ app.post('/api/auth/register', (req, res) => {
 
       const memberCode = generateMemberCode();
       db.prepare(
-        `INSERT INTO members (user_id, member_code, age, gender, address, joining_date, membership_status)
-         VALUES (?, ?, ?, ?, ?, ?, 'Pending')`
-      ).run(userId, memberCode, cleanAge, cleanGender, cleanAddress, todayISO());
+        `INSERT INTO members (user_id, member_code, age, gender, address, joining_date, qr_token, membership_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending')`
+      ).run(userId, memberCode, cleanAge, cleanGender, cleanAddress, todayISO(), crypto.randomUUID());
 
       createNotification(
         userId,
@@ -392,11 +429,12 @@ app.post('/api/auth/reset-password', (req, res) => {
 
 // -------------------- DASHBOARDS --------------------
 
-app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), (_req, res) => {
+app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), (req, res) => {
   try {
     syncMembershipStatusesAndNotify();
     const today = todayISO();
-    const in14Days = addDaysISO(today, 14);
+    const in7Days = addDaysISO(today, 7);
+    const range = dashboardDateRange(req.query);
 
     const counts = db
       .prepare(
@@ -417,12 +455,27 @@ app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), (_req, res) =
     const paymentStats = db
       .prepare(
         `SELECT
-           COALESCE(SUM(CASE WHEN status = 'Completed' THEN amount ELSE 0 END), 0) as totalRevenue,
+           COALESCE(SUM(CASE WHEN status = 'Completed' AND payment_date BETWEEN ? AND ? THEN amount ELSE 0 END), 0) as totalRevenue,
            COALESCE(SUM(CASE WHEN status = 'Pending' THEN amount ELSE 0 END), 0) as pendingAmount,
            SUM(CASE WHEN status = 'Pending' THEN 1 ELSE 0 END) as pendingCount
          FROM payments`
       )
-      .get() as { totalRevenue: number; pendingAmount: number; pendingCount: number };
+      .get(range.start, range.end) as { totalRevenue: number; pendingAmount: number; pendingCount: number };
+
+    const newRegistrations = (db.prepare(`SELECT COUNT(*) as cnt FROM members WHERE joining_date BETWEEN ? AND ?`).get(range.start, range.end) as { cnt: number }).cnt;
+    const regularAttendance = (db.prepare(
+      `SELECT COUNT(*) as cnt FROM attendance WHERE date BETWEEN ? AND ? GROUP BY member_id HAVING COUNT(*) >= 12`
+    ).all(addDaysISO(today, -29), today) as unknown[]).length;
+    const inactiveMembers = (db.prepare(
+      `SELECT COUNT(*) as cnt FROM members m WHERE m.membership_status = 'Active' AND NOT EXISTS
+       (SELECT 1 FROM attendance a WHERE a.member_id = m.id AND a.date >= ?)`
+    ).get(addDaysISO(today, -29)) as { cnt: number }).cnt;
+    const upcomingCount = (db.prepare(
+      `SELECT COUNT(*) as cnt FROM members WHERE membership_status = 'Active' AND membership_end_date BETWEEN ? AND ?`
+    ).get(today, in7Days) as { cnt: number }).cnt;
+    const totalFineAmount = (db.prepare(
+      `SELECT COALESCE(SUM(amount), 0) as total FROM fines`
+    ).get() as { total: number }).total;
 
     const upcomingExpirations = db
       .prepare(
@@ -437,7 +490,7 @@ app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), (_req, res) =
          ORDER BY m.membership_end_date ASC
          LIMIT 8`
       )
-      .all(today, in14Days);
+      .all(today, in7Days);
 
     const recentRegistrations = db
       .prepare(
@@ -464,13 +517,44 @@ app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), (_req, res) =
       )
       .all();
 
-    // Attendance last 7 days
-    const attendanceSeries = [];
-    for (let i = 6; i >= 0; i--) {
-      const d = addDaysISO(today, -i);
-      const r = db.prepare(`SELECT COUNT(*) as cnt FROM attendance WHERE date = ?`).get(d) as { cnt: number };
-      attendanceSeries.push({ date: d, label: d.slice(5), count: r.cnt });
+    const dailyAttendanceStart = range.start > addDaysISO(range.end, -30) ? range.start : addDaysISO(range.end, -30);
+    const attendanceCounts = db.prepare(
+      `SELECT date, COUNT(*) as count FROM attendance WHERE date BETWEEN ? AND ? GROUP BY date ORDER BY date`
+    ).all(dailyAttendanceStart, range.end) as Array<{ date: string; count: number }>;
+    const attendanceByDate = new Map(attendanceCounts.map((entry) => [entry.date, entry.count]));
+    const attendanceSeries: Array<{ date: string; label: string; count: number }> = [];
+    for (let date = dailyAttendanceStart; date <= range.end; date = addDaysISO(date, 1)) {
+      attendanceSeries.push({ date, label: date.slice(5), count: attendanceByDate.get(date) || 0 });
     }
+
+    const monthlyRevenue = db.prepare(
+      `SELECT substr(payment_date, 1, 7) as label, COALESCE(SUM(amount), 0) as value FROM payments
+       WHERE status = 'Completed' AND payment_date BETWEEN ? AND ? GROUP BY substr(payment_date, 1, 7) ORDER BY label`
+    ).all(range.start, range.end);
+    const monthlyRegistrations = db.prepare(
+      `SELECT substr(joining_date, 1, 7) as label, COUNT(*) as value FROM members
+       WHERE joining_date BETWEEN ? AND ? GROUP BY substr(joining_date, 1, 7) ORDER BY label`
+    ).all(range.start, range.end);
+    const monthlyAttendance = db.prepare(
+      `SELECT substr(date, 1, 7) as label, COUNT(*) as value FROM attendance
+       WHERE date BETWEEN ? AND ? GROUP BY substr(date, 1, 7) ORDER BY label`
+    ).all(range.start, range.end);
+    const memberStatusDistribution = db.prepare(
+      `SELECT CASE WHEN membership_end_date < ? THEN 'Expired' WHEN membership_end_date BETWEEN ? AND ? THEN 'Expiring Soon' WHEN membership_status = 'Active' THEN 'Active' ELSE 'Pending Renewal' END as label,
+       COUNT(*) as value FROM members GROUP BY label ORDER BY label`
+    ).all(today, today, in7Days);
+    const planDistribution = db.prepare(
+      `SELECT COALESCE(p.name, 'No plan') as label, COUNT(m.id) as value FROM members m LEFT JOIN membership_plans p ON p.id = m.plan_id GROUP BY p.id, p.name ORDER BY value DESC`
+    ).all();
+    const trainerPerformance = db.prepare(
+      `SELECT u.full_name as label, COUNT(DISTINCT m.id) as members,
+        (SELECT COUNT(*) FROM workout_plans w WHERE w.trainer_id = t.id AND w.is_completed = 1 AND date(w.completed_at) BETWEEN ? AND ?) as value
+       FROM trainers t JOIN users u ON u.id = t.user_id LEFT JOIN members m ON m.trainer_id = t.id
+       GROUP BY t.id ORDER BY value DESC, members DESC`
+    ).all(range.start, range.end);
+    const paymentStatus = db.prepare(
+      `SELECT status as label, COUNT(*) as value FROM payments WHERE payment_date BETWEEN ? AND ? GROUP BY status ORDER BY status`
+    ).all(range.start, range.end);
 
     // Revenue by payment method
     const revenueByMethod = db
@@ -490,6 +574,12 @@ app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), (_req, res) =
         pendingMembers: counts.pendingMembers || 0,
         totalTrainers: trainerCount,
         todayAttendance,
+        upcomingExpiryMembers: upcomingCount,
+        regularAttendanceMembers: regularAttendance,
+        inactiveMembers,
+        newRegistrations,
+        monthlyRevenue: paymentStats.totalRevenue || 0,
+        totalFineAmount,
         totalRevenue: paymentStats.totalRevenue || 0,
         pendingPaymentsAmount: paymentStats.pendingAmount || 0,
         pendingPaymentsCount: paymentStats.pendingCount || 0,
@@ -499,6 +589,9 @@ app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), (_req, res) =
       recentPayments,
       attendanceSeries,
       revenueByMethod,
+      charts: { monthlyRevenue, monthlyRegistrations, dailyAttendance: attendanceSeries, monthlyAttendance,
+        memberStatusDistribution, planDistribution, trainerPerformance, paymentStatus },
+      filters: range,
     });
   } catch (err) {
     console.error('Admin dashboard error:', err);
@@ -704,7 +797,12 @@ app.get('/api/members', requireAuth, requireRole('admin', 'trainer'), (req: Auth
       params.push(Number(req.query.trainerId));
     }
 
-    if (status && ['Active', 'Expired', 'Pending'].includes(status)) {
+    if (status === 'Expiring Soon') {
+      whereClauses.push(`m.membership_status = 'Active' AND m.membership_end_date BETWEEN ? AND ?`);
+      params.push(todayISO(), addDaysISO(todayISO(), 7));
+    } else if (status === 'Pending Renewal') {
+      whereClauses.push(`m.membership_status = 'Pending'`);
+    } else if (status && ['Active', 'Expired', 'Pending'].includes(status)) {
       whereClauses.push('m.membership_status = ?');
       params.push(status);
     }
@@ -734,7 +832,9 @@ app.get('/api/members', requireAuth, requireRole('admin', 'trainer'), (req: Auth
       .prepare(
         `SELECT m.*, u.full_name, u.email, u.username, u.phone, u.avatar_url,
                 p.name as plan_name, p.price as plan_price, p.duration_days as plan_duration,
-                tu.full_name as trainer_name
+                tu.full_name as trainer_name,
+                COALESCE((SELECT py.status FROM payments py WHERE py.member_id = m.id ORDER BY py.id DESC LIMIT 1), 'Unpaid') as payment_status,
+                (SELECT h.renewal_date FROM membership_history h WHERE h.member_id = m.id ORDER BY h.id DESC LIMIT 1) as last_renewal_date
          FROM members m
          JOIN users u ON u.id = m.user_id
          LEFT JOIN membership_plans p ON p.id = m.plan_id
@@ -744,7 +844,17 @@ app.get('/api/members', requireAuth, requireRole('admin', 'trainer'), (req: Auth
          ORDER BY ${orderCol} ${sortDir}
          LIMIT ? OFFSET ?`
       )
-      .all(...params, pageSize, offset);
+      .all(...params, pageSize, offset)
+      .map((member: any) => ({
+        ...member,
+        membership_status: member.membership_status === 'Pending'
+          ? 'Pending Renewal'
+          : member.membership_status === 'Expired' || (member.membership_end_date && member.membership_end_date < todayISO())
+            ? 'Expired'
+            : member.membership_end_date && member.membership_end_date <= addDaysISO(todayISO(), 7)
+              ? 'Expiring Soon'
+              : 'Active',
+      }));
 
     res.json({
       items: rows,
@@ -757,6 +867,29 @@ app.get('/api/members', requireAuth, requireRole('admin', 'trainer'), (req: Auth
     console.error('List members error:', err);
     res.status(500).json({ error: 'Failed to load members.' });
   }
+});
+
+app.get('/api/members/me/qr', requireAuth, (req: AuthRequest, res) => {
+  if (req.user!.role !== 'member' || !req.user!.member_id) {
+    res.status(403).json({ error: 'Member QR passes are available to member accounts.' });
+    return;
+  }
+  const member = db.prepare(
+    `SELECT m.member_code, m.qr_token, p.name as plan_name, m.membership_start_date, m.membership_end_date,
+      CASE WHEN m.membership_end_date < date('now') OR m.membership_status = 'Expired' THEN 'Expired'
+        WHEN m.membership_status = 'Pending' THEN 'Pending Renewal'
+        WHEN m.membership_end_date <= date('now', '+7 day') THEN 'Expiring Soon' ELSE 'Active' END as membership_status,
+      COALESCE((SELECT py.status FROM payments py WHERE py.member_id = m.id ORDER BY py.id DESC LIMIT 1), 'Unpaid') as payment_status,
+      (SELECT h.renewal_date FROM membership_history h WHERE h.member_id = m.id ORDER BY h.id DESC LIMIT 1) as last_renewal_date
+     FROM members m LEFT JOIN membership_plans p ON p.id = m.plan_id WHERE m.id = ?`
+  ).get(req.user!.member_id) as
+    | { member_code: string; qr_token: string; plan_name: string | null; membership_start_date: string | null; membership_end_date: string | null; membership_status: string; payment_status: string; last_renewal_date: string | null }
+    | undefined;
+  if (!member?.qr_token) {
+    res.status(404).json({ error: 'Member QR pass was not found.' });
+    return;
+  }
+  res.json(member);
 });
 
 app.post('/api/members', requireAuth, requireRole('admin'), (req, res) => {
@@ -796,9 +929,13 @@ app.post('/api/members', requireAuth, requireRole('admin'), (req, res) => {
     let status: 'Active' | 'Pending' = 'Pending';
 
     if (plan_id) {
-      const plan = db.prepare(`SELECT id, duration_days, name FROM membership_plans WHERE id = ?`).get(Number(plan_id)) as
-        | { id: number; duration_days: number; name: string }
+      const plan = db.prepare(`SELECT id, duration_days, name, is_active FROM membership_plans WHERE id = ?`).get(Number(plan_id)) as
+        | { id: number; duration_days: number; name: string; is_active: number }
         | undefined;
+      if (!plan || !plan.is_active) {
+        res.status(400).json({ error: 'Select an active membership plan.' });
+        return;
+      }
       if (plan) {
         startDate = joinDate;
         endDate = addDaysISO(joinDate, plan.duration_days);
@@ -818,8 +955,8 @@ app.post('/api/members', requireAuth, requireRole('admin'), (req, res) => {
 
       const mRes = db
         .prepare(
-          `INSERT INTO members (user_id, member_code, age, gender, address, joining_date, trainer_id, plan_id, membership_start_date, membership_end_date, membership_status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO members (user_id, member_code, age, gender, address, joining_date, trainer_id, plan_id, membership_start_date, membership_end_date, qr_token, membership_status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           userId,
@@ -832,8 +969,15 @@ app.post('/api/members', requireAuth, requireRole('admin'), (req, res) => {
           plan_id ? Number(plan_id) : null,
           startDate,
           endDate,
+          crypto.randomUUID(),
           status
         );
+
+      if (plan_id && startDate && endDate) {
+        db.prepare(`INSERT INTO membership_history (member_id, plan_id, start_date, end_date, renewal_date) VALUES (?, ?, ?, ?, ?)`).run(
+          Number(mRes.lastInsertRowid), Number(plan_id), startDate, endDate, startDate
+        );
+      }
 
       createNotification(
         userId,
@@ -979,22 +1123,29 @@ app.post('/api/members/:id/assign-plan', requireAuth, requireRole('admin'), (req
       | { user_id: number }
       | undefined;
     const plan = db
-      .prepare(`SELECT id, name, duration_days, price FROM membership_plans WHERE id = ?`)
-      .get(Number(plan_id)) as { id: number; name: string; duration_days: number; price: number } | undefined;
+      .prepare(`SELECT id, name, duration_days, price, is_active FROM membership_plans WHERE id = ?`)
+      .get(Number(plan_id)) as { id: number; name: string; duration_days: number; price: number; is_active: number } | undefined;
 
     if (!member || !plan) {
       res.status(404).json({ error: 'Member or membership plan not found.' });
+      return;
+    }
+    if (!plan.is_active) {
+      res.status(400).json({ error: 'This plan is inactive and cannot be assigned.' });
       return;
     }
 
     const start = start_date || todayISO();
     const end = addDaysISO(start, plan.duration_days);
 
+    db.exec('BEGIN');
+    try {
     db.prepare(
       `UPDATE members
        SET plan_id = ?, membership_start_date = ?, membership_end_date = ?, membership_status = 'Active'
        WHERE id = ?`
     ).run(plan.id, start, end, memberId);
+    db.prepare(`INSERT INTO membership_history (member_id, plan_id, start_date, end_date, renewal_date) VALUES (?, ?, ?, ?, ?)`).run(memberId, plan.id, start, end, start);
 
     createNotification(
       member.user_id,
@@ -1003,7 +1154,13 @@ app.post('/api/members/:id/assign-plan', requireAuth, requireRole('admin'), (req
       'membership'
     );
 
+    db.exec('COMMIT');
+
     res.json({ start_date: start, end_date: end, status: 'Active' });
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   } catch (err) {
     console.error('Assign plan error:', err);
     res.status(500).json({ error: 'Failed to assign membership plan.' });
@@ -1013,7 +1170,7 @@ app.post('/api/members/:id/assign-plan', requireAuth, requireRole('admin'), (req
 app.post('/api/members/:id/renew', requireAuth, requireRole('admin'), (req, res) => {
   try {
     const memberId = Number(req.params.id);
-    const { plan_id } = req.body ?? {};
+    const { plan_id, payment_method, transaction_id } = req.body ?? {};
     const member = db.prepare(`SELECT * FROM members WHERE id = ?`).get(memberId) as Record<string, any> | undefined;
     if (!member) {
       res.status(404).json({ error: 'Member not found.' });
@@ -1022,27 +1179,44 @@ app.post('/api/members/:id/renew', requireAuth, requireRole('admin'), (req, res)
 
     const chosenPlanId = plan_id ? Number(plan_id) : member.plan_id;
     const plan = db
-      .prepare(`SELECT id, name, duration_days FROM membership_plans WHERE id = ?`)
-      .get(chosenPlanId) as { id: number; name: string; duration_days: number } | undefined;
+      .prepare(`SELECT id, name, duration_days, price, is_active FROM membership_plans WHERE id = ?`)
+      .get(chosenPlanId) as { id: number; name: string; duration_days: number; price: number; is_active: number } | undefined;
 
     if (!plan) {
       res.status(400).json({ error: 'Please select a valid membership plan to renew.' });
       return;
     }
+    if (!plan.is_active) {
+      res.status(400).json({ error: 'This plan is inactive and cannot be renewed.' });
+      return;
+    }
+    if (!['Cash', 'UPI', 'Card'].includes(payment_method) || !String(transaction_id || '').trim()) {
+      res.status(400).json({ error: 'Choose a payment method and enter a payment reference for the renewal.' });
+      return;
+    }
 
     const today = todayISO();
-    const baseStart =
+    const newStart =
       member.membership_status === 'Active' && member.membership_end_date && member.membership_end_date >= today
-        ? member.membership_end_date
+        ? addDaysISO(member.membership_end_date, 1)
         : today;
-    const newStart = member.membership_status === 'Active' && member.membership_start_date ? member.membership_start_date : today;
-    const newEnd = addDaysISO(baseStart, plan.duration_days);
+    const newEnd = addDaysISO(newStart, plan.duration_days);
 
+    db.exec('BEGIN');
+    try {
     db.prepare(
       `UPDATE members
        SET plan_id = ?, membership_start_date = ?, membership_end_date = ?, membership_status = 'Active'
        WHERE id = ?`
     ).run(plan.id, newStart, newEnd, memberId);
+
+    const receiptNumber = generateReceiptNumber();
+    const paymentRes = db.prepare(
+      `INSERT INTO payments (member_id, plan_id, amount, payment_date, payment_method, transaction_id, status, receipt_number, notes)
+       VALUES (?, ?, ?, ?, ?, ?, 'Pending', ?, 'Membership renewal awaiting payment confirmation')`
+    ).run(memberId, plan.id, plan.price, today, payment_method, String(transaction_id).trim(), receiptNumber);
+    db.prepare(`INSERT INTO membership_history (member_id, plan_id, start_date, end_date, renewal_date, payment_id) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(memberId, plan.id, newStart, newEnd, today, Number(paymentRes.lastInsertRowid));
 
     createNotification(
       member.user_id,
@@ -1051,7 +1225,13 @@ app.post('/api/members/:id/renew', requireAuth, requireRole('admin'), (req, res)
       'membership'
     );
 
-    res.json({ start_date: newStart, end_date: newEnd, status: 'Active' });
+    db.exec('COMMIT');
+
+    res.json({ start_date: newStart, end_date: newEnd, status: 'Active', payment_status: 'Pending', receipt_number: receiptNumber });
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   } catch (err) {
     console.error('Renew error:', err);
     res.status(500).json({ error: 'Failed to renew membership.' });
@@ -1191,12 +1371,12 @@ app.delete('/api/trainers/:id', requireAuth, requireRole('admin'), (req, res) =>
 
 // -------------------- MEMBERSHIP PLANS --------------------
 
-app.get('/api/plans', requireAuth, (_req, res) => {
+app.get('/api/plans', requireAuth, (req: AuthRequest, res) => {
   try {
     const rows = db
       .prepare(
         `SELECT p.*, (SELECT COUNT(*) FROM members m WHERE m.plan_id = p.id AND m.membership_status = 'Active') as active_subscribers
-         FROM membership_plans p
+         FROM membership_plans p ${req.user!.role === 'admin' ? '' : 'WHERE p.is_active = 1'}
          ORDER BY p.duration_days ASC`
       )
       .all();
@@ -1209,18 +1389,20 @@ app.get('/api/plans', requireAuth, (_req, res) => {
 
 app.post('/api/plans', requireAuth, requireRole('admin'), (req, res) => {
   try {
-    const { name, duration_days, price, benefits } = req.body ?? {};
+    const { name, duration_days, price, benefits, description, is_active } = req.body ?? {};
     if (!name || !duration_days || price === undefined) {
       res.status(400).json({ error: 'Plan name, duration days, and price are required.' });
       return;
     }
     const r = db
-      .prepare(`INSERT INTO membership_plans (name, duration_days, price, benefits) VALUES (?, ?, ?, ?)`)
+      .prepare(`INSERT INTO membership_plans (name, duration_days, price, benefits, description, is_active) VALUES (?, ?, ?, ?, ?, ?)`)
       .run(
         String(name).trim(),
         Math.max(1, Number(duration_days)),
         Math.max(0, Number(price)),
-        String(benefits || '').trim()
+        String(benefits || '').trim(),
+        String(description || '').trim(),
+        is_active === 0 ? 0 : 1
       );
     res.status(201).json({ id: Number(r.lastInsertRowid) });
   } catch (err) {
@@ -1239,12 +1421,14 @@ app.patch('/api/plans/:id', requireAuth, requireRole('admin'), (req, res) => {
       res.status(404).json({ error: 'Membership plan not found.' });
       return;
     }
-    const { name, duration_days, price, benefits } = req.body ?? {};
-    db.prepare(`UPDATE membership_plans SET name = ?, duration_days = ?, price = ?, benefits = ? WHERE id = ?`).run(
+    const { name, duration_days, price, benefits, description, is_active } = req.body ?? {};
+    db.prepare(`UPDATE membership_plans SET name = ?, duration_days = ?, price = ?, benefits = ?, description = ?, is_active = ? WHERE id = ?`).run(
       name ? String(name).trim() : existing.name,
       duration_days ? Math.max(1, Number(duration_days)) : existing.duration_days,
       price !== undefined ? Math.max(0, Number(price)) : existing.price,
       benefits !== undefined ? String(benefits).trim() : existing.benefits,
+      description !== undefined ? String(description).trim() : existing.description,
+      is_active === undefined ? existing.is_active : is_active ? 1 : 0,
       planId
     );
     res.json({ ok: true });
@@ -1257,6 +1441,16 @@ app.patch('/api/plans/:id', requireAuth, requireRole('admin'), (req, res) => {
 app.delete('/api/plans/:id', requireAuth, requireRole('admin'), (req, res) => {
   try {
     const planId = Number(req.params.id);
+    const exists = db.prepare(`SELECT id FROM membership_plans WHERE id = ?`).get(planId);
+    if (!exists) {
+      res.status(404).json({ error: 'Membership plan not found.' });
+      return;
+    }
+    const used = db.prepare(`SELECT (SELECT COUNT(*) FROM members WHERE plan_id = ?) + (SELECT COUNT(*) FROM membership_history WHERE plan_id = ?) as count`).get(planId, planId) as { count: number };
+    if (used.count > 0) {
+      res.status(409).json({ error: 'This plan is assigned to members. Deactivate it instead.' });
+      return;
+    }
     db.prepare(`DELETE FROM membership_plans WHERE id = ?`).run(planId);
     res.json({ ok: true });
   } catch (err) {
@@ -1433,24 +1627,26 @@ app.patch('/api/payments/:id/confirm', requireAuth, requireRole('admin'), (req: 
 
       // If linked to a plan, activate or extend membership
       if (payment.plan_id) {
+        const alreadyRecorded = db.prepare(`SELECT id FROM membership_history WHERE payment_id = ?`).get(paymentId);
         const plan = db
           .prepare(`SELECT id, name, duration_days FROM membership_plans WHERE id = ?`)
           .get(payment.plan_id) as { id: number; name: string; duration_days: number } | undefined;
-        if (plan) {
+        if (plan && !alreadyRecorded) {
           const today = todayISO();
           const baseDate =
             member.membership_status === 'Active' && member.membership_end_date && member.membership_end_date >= today
-              ? member.membership_end_date
+              ? addDaysISO(member.membership_end_date, 1)
               : today;
-          const startDate =
-            member.membership_status === 'Active' && member.membership_start_date ? member.membership_start_date : today;
-          const endDate = addDaysISO(baseDate, plan.duration_days);
+          const startDate = baseDate;
+          const endDate = addDaysISO(startDate, plan.duration_days);
 
           db.prepare(
             `UPDATE members
              SET plan_id = ?, membership_start_date = ?, membership_end_date = ?, membership_status = 'Active'
              WHERE id = ?`
           ).run(plan.id, startDate, endDate, member.id);
+          db.prepare(`INSERT INTO membership_history (member_id, plan_id, start_date, end_date, renewal_date, payment_id) VALUES (?, ?, ?, ?, ?, ?)`)
+            .run(member.id, plan.id, startDate, endDate, today, paymentId);
         }
       }
 
@@ -1505,6 +1701,59 @@ app.get('/api/payments/:id/receipt', requireAuth, requireRole('admin', 'member')
   } catch (err) {
     console.error('Receipt error:', err);
     res.status(500).json({ error: 'Failed to load receipt.' });
+  }
+});
+
+app.get('/api/fines', requireAuth, requireRole('admin', 'member'), (req: AuthRequest, res) => {
+  try {
+    const scope = req.user!.role === 'member' ? 'WHERE f.member_id = ?' : '';
+    const rows = db.prepare(
+      `SELECT f.*, u.full_name as member_name, m.member_code FROM fines f
+       JOIN members m ON m.id = f.member_id JOIN users u ON u.id = m.user_id
+       ${scope} ORDER BY f.issued_at DESC, f.id DESC LIMIT 200`
+    ).all(...(req.user!.role === 'member' ? [req.user!.member_id ?? -1] : []));
+    res.json({ items: rows });
+  } catch (err) {
+    console.error('List fines error:', err);
+    res.status(500).json({ error: 'Failed to load fines.' });
+  }
+});
+
+app.post('/api/fines', requireAuth, requireRole('admin'), (req, res) => {
+  try {
+    const memberId = Number(req.body?.member_id);
+    const amount = Number(req.body?.amount);
+    const reason = String(req.body?.reason || '').trim();
+    const member = db.prepare(`SELECT m.id, m.user_id FROM members m WHERE m.id = ?`).get(memberId) as { id: number; user_id: number } | undefined;
+    if (!member || !Number.isFinite(amount) || amount <= 0 || reason.length < 3) {
+      res.status(400).json({ error: 'Select a member and provide a positive fine amount and reason.' });
+      return;
+    }
+    const result = db.prepare(`INSERT INTO fines (member_id, amount, reason, issued_by) VALUES (?, ?, ?, ?)`).run(memberId, amount, reason, (req as AuthRequest).user!.id);
+    createNotification(member.user_id, 'Gym Fine Issued', `A fine of $${amount.toFixed(2)} was added: ${reason}`, 'general');
+    res.status(201).json({ id: Number(result.lastInsertRowid) });
+  } catch (err) {
+    console.error('Create fine error:', err);
+    res.status(500).json({ error: 'Failed to record fine.' });
+  }
+});
+
+app.patch('/api/fines/:id', requireAuth, requireRole('admin'), (req, res) => {
+  try {
+    const status = String(req.body?.status || '');
+    if (!['Paid', 'Waived'].includes(status)) {
+      res.status(400).json({ error: 'Fine status must be Paid or Waived.' });
+      return;
+    }
+    const result = db.prepare(`UPDATE fines SET status = ?, paid_at = CASE WHEN ? = 'Paid' THEN datetime('now') ELSE paid_at END WHERE id = ? AND status = 'Pending'`).run(status, status, Number(req.params.id));
+    if (!result.changes) {
+      res.status(404).json({ error: 'Pending fine not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Update fine error:', err);
+    res.status(500).json({ error: 'Failed to update fine.' });
   }
 });
 
@@ -1957,7 +2206,8 @@ app.get('/api/attendance', requireAuth, (req: AuthRequest, res) => {
     const whereSQL = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
     const items = db
       .prepare(
-        `SELECT a.*, u.full_name as member_name, m.member_code, tu.full_name as trainer_name
+        `SELECT a.*, u.full_name as member_name, m.member_code, tu.full_name as trainer_name,
+                CASE WHEN a.check_out_time IS NULL THEN NULL ELSE CAST((julianday(a.date || ' ' || a.check_out_time) - julianday(a.date || ' ' || a.check_in_time)) * 1440 AS INTEGER) END as duration_minutes
          FROM attendance a
          JOIN members m ON m.id = a.member_id
          JOIN users u ON u.id = m.user_id
@@ -1993,10 +2243,23 @@ app.get('/api/attendance', requireAuth, (req: AuthRequest, res) => {
             : [today])
       ) as { cnt: number };
 
+    let absentMembers: Array<Record<string, any>> = [];
+    if (req.user!.role !== 'member') {
+      const scope = req.user!.role === 'trainer' ? 'AND m.trainer_id = ?' : '';
+      const absentParams = req.user!.role === 'trainer' ? [today, req.user!.trainer_id ?? -1, today] : [today, today];
+      absentMembers = db.prepare(
+        `SELECT m.id, m.member_code, u.full_name FROM members m JOIN users u ON u.id = m.user_id
+         WHERE m.membership_status = 'Active' AND (m.membership_end_date IS NULL OR m.membership_end_date >= ?)
+         ${scope} AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.member_id = m.id AND a.date = ?)
+         ORDER BY u.full_name`
+      ).all(...absentParams) as Array<Record<string, any>>;
+    }
+
     res.json({
       items,
       monthlySummary,
       todayCount: todayRow.cnt,
+      absentMembers,
       month: monthFilter,
     });
   } catch (err) {
@@ -2017,6 +2280,19 @@ app.post('/api/attendance/check-in', requireAuth, (req: AuthRequest, res) => {
     }
 
     const today = todayISO();
+    const target = db.prepare(`SELECT membership_status, membership_end_date FROM members WHERE id = ?`).get(targetMemberId) as
+      | { membership_status: string; membership_end_date: string | null }
+      | undefined;
+    if (!target) {
+      res.status(404).json({ error: 'Member record not found.' });
+      return;
+    }
+    const hasAccess = target.membership_status === 'Active' && !!target.membership_end_date && target.membership_end_date >= today;
+    const exception = req.user!.role === 'admin' && req.body?.allow_expired === true && String(req.body?.exception_note || '').trim().length >= 4;
+    if (!hasAccess && !exception) {
+      res.status(403).json({ error: 'Membership is expired or inactive. An admin must grant and document an access exception.' });
+      return;
+    }
     const existing = db
       .prepare(`SELECT id, check_in_time FROM attendance WHERE member_id = ? AND date = ?`)
       .get(targetMemberId, today) as { id: number; check_in_time: string } | undefined;
@@ -2029,7 +2305,7 @@ app.post('/api/attendance/check-in', requireAuth, (req: AuthRequest, res) => {
     }
 
     const checkInTime = nowTimeHHMM();
-    const notes = String(req.body?.notes || '').trim();
+    const notes = exception ? `Admin access exception: ${String(req.body.exception_note).trim()}` : String(req.body?.notes || '').trim();
     const r = db
       .prepare(`INSERT INTO attendance (member_id, date, check_in_time, notes) VALUES (?, ?, ?, ?)`)
       .run(targetMemberId, today, checkInTime, notes);
@@ -2042,6 +2318,88 @@ app.post('/api/attendance/check-in', requireAuth, (req: AuthRequest, res) => {
     }
     console.error('Check-in error:', err);
     res.status(500).json({ error: 'Failed to mark attendance check-in.' });
+  }
+});
+
+app.post('/api/attendance/qr-check-in', requireAuth, requireRole('admin', 'trainer'), (req: AuthRequest, res) => {
+  try {
+    const token = String(req.body?.qr_token || '').trim();
+    if (!token) {
+      res.status(400).json({ error: 'Scan a member QR code first.' });
+      return;
+    }
+    const member = db.prepare(
+      `SELECT m.id, m.user_id, m.member_code, m.membership_status, m.membership_end_date, u.full_name
+       FROM members m JOIN users u ON u.id = m.user_id WHERE m.qr_token = ?`
+    ).get(token) as { id: number; user_id: number; member_code: string; membership_status: string; membership_end_date: string | null; full_name: string } | undefined;
+    if (!member) {
+      res.status(404).json({ error: 'This QR code does not match a member.' });
+      return;
+    }
+    if (req.user!.role === 'trainer') {
+      const assigned = db.prepare(`SELECT 1 FROM members WHERE id = ? AND trainer_id = ?`).get(member.id, req.user!.trainer_id ?? -1);
+      if (!assigned) {
+        res.status(403).json({ error: 'You can only check in members assigned to you.' });
+        return;
+      }
+    }
+    const today = todayISO();
+    const hasAccess = member.membership_status === 'Active' && !!member.membership_end_date && member.membership_end_date >= today;
+    const exception = req.user!.role === 'admin' && req.body?.allow_expired === true && String(req.body?.exception_note || '').trim().length >= 4;
+    if (!hasAccess && !exception) {
+      res.status(403).json({ error: 'Membership is expired or inactive. An admin must grant and document an access exception.' });
+      return;
+    }
+    const existing = db.prepare(`SELECT check_in_time FROM attendance WHERE member_id = ? AND date = ?`).get(member.id, today) as { check_in_time: string } | undefined;
+    if (existing) {
+      res.status(409).json({ error: `Attendance is already recorded for ${member.full_name} at ${existing.check_in_time}.` });
+      return;
+    }
+    const checkIn = nowTimeHHMM();
+    const notes = exception ? `Admin access exception: ${String(req.body.exception_note).trim()}` : 'QR check-in';
+    const result = db.prepare(`INSERT INTO attendance (member_id, date, check_in_time, notes) VALUES (?, ?, ?, ?)`).run(member.id, today, checkIn, notes);
+    res.status(201).json({ id: Number(result.lastInsertRowid), member_name: member.full_name, member_code: member.member_code, date: today, check_in_time: checkIn, message: `Welcome, ${member.full_name}. Check-in successful.` });
+  } catch (err: any) {
+    if (String(err?.message || '').includes('UNIQUE')) {
+      res.status(409).json({ error: 'This member already has attendance recorded today.' });
+      return;
+    }
+    console.error('QR check-in error:', err);
+    res.status(500).json({ error: 'Unable to complete QR check-in.' });
+  }
+});
+
+app.post('/api/attendance/qr-check-out', requireAuth, requireRole('admin', 'trainer'), (req: AuthRequest, res) => {
+  try {
+    const token = String(req.body?.qr_token || '').trim();
+    const member = db.prepare(
+      `SELECT m.id, m.member_code, u.full_name, m.trainer_id FROM members m JOIN users u ON u.id = m.user_id WHERE m.qr_token = ?`
+    ).get(token) as { id: number; member_code: string; full_name: string; trainer_id: number | null } | undefined;
+    if (!member) {
+      res.status(404).json({ error: 'This QR code does not match a member.' });
+      return;
+    }
+    if (req.user!.role === 'trainer' && member.trainer_id !== req.user!.trainer_id) {
+      res.status(403).json({ error: 'You can only check out members assigned to you.' });
+      return;
+    }
+    const today = todayISO();
+    const attendance = db.prepare(`SELECT id, check_in_time, check_out_time FROM attendance WHERE member_id = ? AND date = ?`).get(member.id, today) as { id: number; check_in_time: string; check_out_time: string | null } | undefined;
+    if (!attendance) {
+      res.status(404).json({ error: 'No check-in was recorded for this member today.' });
+      return;
+    }
+    if (attendance.check_out_time) {
+      res.status(409).json({ error: `${member.full_name} already checked out at ${attendance.check_out_time}.` });
+      return;
+    }
+    const checkOut = nowTimeHHMM();
+    db.prepare(`UPDATE attendance SET check_out_time = ? WHERE id = ?`).run(checkOut, attendance.id);
+    const duration = Math.max(0, Math.round((new Date(`${today}T${checkOut}:00`).getTime() - new Date(`${today}T${attendance.check_in_time}:00`).getTime()) / 60000));
+    res.json({ member_name: member.full_name, member_code: member.member_code, date: today, check_out_time: checkOut, duration_minutes: duration, message: `${member.full_name} checked out after ${duration} minutes.` });
+  } catch (err) {
+    console.error('QR check-out error:', err);
+    res.status(500).json({ error: 'Unable to complete QR check-out.' });
   }
 });
 
@@ -2058,8 +2416,8 @@ app.post('/api/attendance/check-out', requireAuth, (req: AuthRequest, res) => {
 
     const today = todayISO();
     const existing = db
-      .prepare(`SELECT id, check_out_time FROM attendance WHERE member_id = ? AND date = ?`)
-      .get(targetMemberId, today) as { id: number; check_out_time: string | null } | undefined;
+      .prepare(`SELECT id, check_in_time, check_out_time FROM attendance WHERE member_id = ? AND date = ?`)
+      .get(targetMemberId, today) as { id: number; check_in_time: string; check_out_time: string | null } | undefined;
 
     if (!existing) {
       res.status(404).json({ error: 'No active check-in found for today. Please check in first.' });
@@ -2072,7 +2430,8 @@ app.post('/api/attendance/check-out', requireAuth, (req: AuthRequest, res) => {
 
     const checkOutTime = nowTimeHHMM();
     db.prepare(`UPDATE attendance SET check_out_time = ? WHERE id = ?`).run(checkOutTime, existing.id);
-    res.json({ date: today, check_out_time: checkOutTime });
+    const durationMinutes = Math.max(0, Math.round((new Date(`${today}T${checkOutTime}:00`).getTime() - new Date(`${today}T${existing.check_in_time}:00`).getTime()) / 60000));
+    res.json({ date: today, check_out_time: checkOutTime, duration_minutes: durationMinutes });
   } catch (err) {
     console.error('Check-out error:', err);
     res.status(500).json({ error: 'Failed to record check-out.' });
