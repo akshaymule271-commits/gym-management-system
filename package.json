@@ -12,13 +12,18 @@
     "start": "node -e \"process.env.NODE_ENV='production'; import('./server.js')\"",
     "preview": "vite preview",
     "clean": "node -e \"const fs=require('node:fs');fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('server.js',{force:true});\"",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "migrate:firestore:plan": "cross-env NODE_ENV=production tsx scripts/migrate-sqlite-to-firestore.ts --plan",
+    "migrate:firestore": "cross-env NODE_ENV=production tsx scripts/migrate-sqlite-to-firestore.ts",
+    "emulators": "firebase emulators:start --only firestore --project demo-ironpeak"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
+    "cross-env": "^7.0.3",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "firebase-admin": "^14.6.0",
     "html5-qrcode": "^2.3.9",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
