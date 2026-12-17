@@ -1,11 +1,11 @@
-import 'dotenv/config';
+import './src/server/env.ts';
 import express from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { createServer as createViteServer } from 'vite';
+import { COLLECTIONS } from './src/server/firebase.ts';
 import {
-  db,
   initSchema,
   seedDatabaseIfEmpty,
   syncMembershipStatusesAndNotify,
@@ -15,7 +15,24 @@ import {
   addDaysISO,
   nowTimeHHMM,
   purgeExpiredSessions,
+  memberCodeForId,
+  generateReceiptNumber,
+  createNotification,
+  type DbRow,
 } from './src/server/db.ts';
+import {
+  deleteRow,
+  deleteRows,
+  getRow,
+  insertRow,
+  loadRows,
+  nextId,
+  patchWhere,
+  setRowWithId,
+  updateRow,
+  insertAttendanceOnce,
+  sqlNow,
+} from './src/server/store.ts';
 import {
   createSession,
   deleteSession,
@@ -24,10 +41,6 @@ import {
   requireRole,
   type AuthRequest,
 } from './src/server/auth.ts';
-
-initSchema();
-seedDatabaseIfEmpty();
-purgeExpiredSessions();
 
 const app = express();
 app.disable('x-powered-by');
@@ -71,48 +84,53 @@ function parsePositiveInt(val: unknown, fallback: number): number {
   return Math.floor(n);
 }
 
-function generateReceiptNumber(): string {
-  const yr = new Date().getFullYear();
-  const suffix = crypto.randomInt(1000, 9999);
-  const stamp = Date.now().toString().slice(-4);
-  return `RCP-${yr}-${stamp}${suffix}`;
+function asId(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : -1;
 }
 
-function generateMemberCode(): string {
-  const row = db.prepare(`SELECT COALESCE(MAX(id), 0) + 1001 as next_num FROM members`).get() as {
-    next_num: number;
-  };
-  return `MEM-${row.next_num}`;
+function includesText(hay: unknown, needle: string): boolean {
+  return String(hay ?? '').toLowerCase().includes(needle);
 }
 
-function createNotification(
-  userId: number,
-  title: string,
-  message: string,
-  category: 'membership' | 'payment' | 'workout' | 'diet' | 'general'
-): void {
-  db.prepare(`INSERT INTO notifications (user_id, title, message, category) VALUES (?, ?, ?, ?)`).run(
-    userId,
-    title,
-    message,
-    category
-  );
+function byIdDesc<T extends DbRow>(a: T, b: T): number {
+  return Number(b.id) - Number(a.id);
+}
+
+function sortByField<T extends DbRow>(items: T[], field: string, dir: 'ASC' | 'DESC'): T[] {
+  const mul = dir === 'ASC' ? 1 : -1;
+  return [...items].sort((a, b) => {
+    const av = a[field];
+    const bv = b[field];
+    if (av == null && bv == null) return 0;
+    if (av == null) return 1;
+    if (bv == null) return -1;
+    if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * mul;
+    return String(av).localeCompare(String(bv)) * mul;
+  });
+}
+
+async function getUserById(userId: number): Promise<DbRow | null> {
+  return getRow<DbRow>(COLLECTIONS.users, userId);
+}
+
+async function getMemberById(memberId: number): Promise<DbRow | null> {
+  return getRow<DbRow>(COLLECTIONS.members, memberId);
+}
+
+async function getTrainerById(trainerId: number): Promise<DbRow | null> {
+  return getRow<DbRow>(COLLECTIONS.trainers, trainerId);
+}
+
+async function getPlanById(planId: number): Promise<DbRow | null> {
+  return getRow<DbRow>(COLLECTIONS.plans, planId);
 }
 
 // -------------------- AUTH ROUTES --------------------
 
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
   try {
-    const {
-      full_name,
-      email,
-      username,
-      password,
-      phone,
-      age,
-      gender,
-      address,
-    } = req.body ?? {};
+    const { full_name, email, username, password, phone, age, gender, address } = req.body ?? {};
 
     if (!full_name || !email || !password) {
       res.status(400).json({ error: 'Full name, email, and password are required.' });
@@ -131,9 +149,10 @@ app.post('/api/auth/register', (req, res) => {
       return;
     }
 
-    const existing = db
-      .prepare(`SELECT id FROM users WHERE email = ? OR username = ?`)
-      .get(cleanEmail, cleanUsername);
+    const users = await loadRows(COLLECTIONS.users);
+    const existing = users.find(
+      (u) => String(u.email).toLowerCase() === cleanEmail || String(u.username).toLowerCase() === cleanUsername
+    );
     if (existing) {
       res.status(409).json({ error: 'An account with this email or username already exists.' });
       return;
@@ -144,44 +163,52 @@ app.post('/api/auth/register', (req, res) => {
     const cleanGender = ['Male', 'Female', 'Other'].includes(gender) ? gender : 'Other';
     const cleanAddress = String(address || '').trim();
 
-    db.exec('BEGIN');
-    try {
-      const userRes = db
-        .prepare(
-          `INSERT INTO users (email, username, password_hash, role, full_name, phone) VALUES (?, ?, ?, 'member', ?, ?)`
-        )
-        .run(cleanEmail, cleanUsername, hashPassword(rawPassword), cleanName, cleanPhone);
-      const userId = Number(userRes.lastInsertRowid);
+    const userId = await insertRow(COLLECTIONS.users, {
+      email: cleanEmail,
+      username: cleanUsername,
+      password_hash: hashPassword(rawPassword),
+      role: 'member',
+      full_name: cleanName,
+      phone: cleanPhone,
+      avatar_url: '',
+      is_active: 1,
+      created_at: sqlNow(),
+    });
 
-      const memberCode = generateMemberCode();
-      db.prepare(
-        `INSERT INTO members (user_id, member_code, age, gender, address, joining_date, membership_status)
-         VALUES (?, ?, ?, ?, ?, ?, 'Pending')`
-      ).run(userId, memberCode, cleanAge, cleanGender, cleanAddress, todayISO());
+    const newMemberId = await nextId(COLLECTIONS.members);
+    const memberCode = memberCodeForId(newMemberId);
+    await setRowWithId(COLLECTIONS.members, newMemberId, {
+      user_id: userId,
+      member_code: memberCode,
+      age: cleanAge,
+      gender: cleanGender,
+      address: cleanAddress,
+      joining_date: todayISO(),
+      trainer_id: null,
+      plan_id: null,
+      membership_start_date: null,
+      membership_end_date: null,
+      membership_status: 'Pending',
+      created_at: sqlNow(),
+    });
 
-      createNotification(
-        userId,
-        'Welcome to IronPeak Gym',
-        `Your member account (${memberCode}) is registered. Visit the front desk or select a membership plan to activate full access.`,
-        'general'
-      );
+    await createNotification(
+      userId,
+      'Welcome to IronPeak Gym',
+      `Your member account (${memberCode}) is registered. Visit the front desk or select a membership plan to activate full access.`,
+      'general'
+    );
 
-      db.exec('COMMIT');
-
-      const token = createSession(userId);
-      const user = getAuthUserById(userId);
-      res.status(201).json({ token, user });
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    const token = await createSession(userId);
+    const user = await getAuthUserById(userId);
+    res.status(201).json({ token, user });
   } catch (err) {
     console.error('Register error:', err);
     res.status(500).json({ error: 'Unable to complete registration.' });
   }
 });
 
-app.post('/api/auth/login', rateLimitAuth, (req, res) => {
+app.post('/api/auth/login', rateLimitAuth, async (req, res) => {
   try {
     const { identifier, password } = req.body ?? {};
     if (!identifier || !password) {
@@ -189,18 +216,19 @@ app.post('/api/auth/login', rateLimitAuth, (req, res) => {
       return;
     }
     const cleanId = String(identifier).trim().toLowerCase();
-    const userRow = db
-      .prepare(`SELECT id, password_hash, is_active FROM users WHERE lower(email) = ? OR lower(username) = ?`)
-      .get(cleanId, cleanId) as { id: number; password_hash: string; is_active: number } | undefined;
+    const users = await loadRows(COLLECTIONS.users);
+    const userRow = users.find(
+      (u) => String(u.email).toLowerCase() === cleanId || String(u.username).toLowerCase() === cleanId
+    );
 
-    if (!userRow || !userRow.is_active || !verifyPassword(String(password), userRow.password_hash)) {
+    if (!userRow || !userRow.is_active || !verifyPassword(String(password), String(userRow.password_hash))) {
       res.status(401).json({ error: 'Invalid credentials. Please check your email/username and password.' });
       return;
     }
 
-    syncMembershipStatusesAndNotify();
-    const token = createSession(userRow.id);
-    const user = getAuthUserById(userRow.id);
+    await syncMembershipStatusesAndNotify();
+    const token = await createSession(Number(userRow.id));
+    const user = await getAuthUserById(Number(userRow.id));
     res.json({ token, user });
   } catch (err) {
     console.error('Login error:', err);
@@ -208,18 +236,23 @@ app.post('/api/auth/login', rateLimitAuth, (req, res) => {
   }
 });
 
-app.post('/api/auth/logout', requireAuth, (req: AuthRequest, res) => {
-  if (req.sessionTokenHash) {
-    deleteSession(req.sessionTokenHash);
+app.post('/api/auth/logout', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    if (req.sessionTokenHash) {
+      await deleteSession(req.sessionTokenHash);
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Logout error:', err);
+    res.status(500).json({ error: 'Failed to log out.' });
   }
-  res.json({ ok: true });
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
   res.json({ user: req.user });
 });
 
-app.patch('/api/auth/profile', requireAuth, (req: AuthRequest, res) => {
+app.patch('/api/auth/profile', requireAuth, async (req: AuthRequest, res) => {
   try {
     const user = req.user!;
     const { full_name, phone, age, gender, address, specialization, bio } = req.body ?? {};
@@ -229,34 +262,29 @@ app.patch('/api/auth/profile', requireAuth, (req: AuthRequest, res) => {
       return;
     }
 
-    db.prepare(`UPDATE users SET full_name = ?, phone = ? WHERE id = ?`).run(
-      String(full_name).trim(),
-      String(phone || '').trim(),
-      user.id
-    );
+    await updateRow(COLLECTIONS.users, user.id, {
+      full_name: String(full_name).trim(),
+      phone: String(phone || '').trim(),
+    });
 
     if (user.role === 'member' && user.member_id) {
       const cleanAge = Math.max(14, Math.min(100, Number(age) || 25));
       const cleanGender = ['Male', 'Female', 'Other'].includes(gender) ? gender : 'Other';
-      db.prepare(`UPDATE members SET age = ?, gender = ?, address = ? WHERE id = ?`).run(
-        cleanAge,
-        cleanGender,
-        String(address || '').trim(),
-        user.member_id
-      );
+      await updateRow(COLLECTIONS.members, user.member_id, {
+        age: cleanAge,
+        gender: cleanGender,
+        address: String(address || '').trim(),
+      });
     }
 
-    if (user.role === 'trainer' && user.trainer_id) {
-      if (specialization) {
-        db.prepare(`UPDATE trainers SET specialization = ?, bio = ? WHERE id = ?`).run(
-          String(specialization).trim(),
-          String(bio || '').trim(),
-          user.trainer_id
-        );
-      }
+    if (user.role === 'trainer' && user.trainer_id && specialization) {
+      await updateRow(COLLECTIONS.trainers, user.trainer_id, {
+        specialization: String(specialization).trim(),
+        bio: String(bio || '').trim(),
+      });
     }
 
-    const updatedUser = getAuthUserById(user.id);
+    const updatedUser = await getAuthUserById(user.id);
     res.json({ user: updatedUser });
   } catch (err) {
     console.error('Profile update error:', err);
@@ -264,7 +292,7 @@ app.patch('/api/auth/profile', requireAuth, (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/auth/change-password', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/auth/change-password', requireAuth, async (req: AuthRequest, res) => {
   try {
     const { currentPassword, newPassword } = req.body ?? {};
     if (!currentPassword || !newPassword) {
@@ -276,18 +304,13 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthRequest, res) => {
       return;
     }
 
-    const row = db.prepare(`SELECT password_hash FROM users WHERE id = ?`).get(req.user!.id) as {
-      password_hash: string;
-    };
-    if (!verifyPassword(String(currentPassword), row.password_hash)) {
+    const row = await getUserById(req.user!.id);
+    if (!row || !verifyPassword(String(currentPassword), String(row.password_hash))) {
       res.status(400).json({ error: 'Current password is incorrect.' });
       return;
     }
 
-    db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(
-      hashPassword(String(newPassword)),
-      req.user!.id
-    );
+    await updateRow(COLLECTIONS.users, req.user!.id, { password_hash: hashPassword(String(newPassword)) });
     res.json({ message: 'Password updated successfully.' });
   } catch (err) {
     console.error('Change password error:', err);
@@ -295,7 +318,7 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/auth/forgot-password', rateLimitAuth, (req, res) => {
+app.post('/api/auth/forgot-password', rateLimitAuth, async (req, res) => {
   try {
     const { email, phone } = req.body ?? {};
     if (!email || !phone) {
@@ -305,11 +328,10 @@ app.post('/api/auth/forgot-password', rateLimitAuth, (req, res) => {
 
     const cleanEmail = String(email).trim().toLowerCase();
     const cleanPhone = String(phone).trim();
-    const userRow = db
-      .prepare(`SELECT id, phone, is_active FROM users WHERE lower(email) = ?`)
-      .get(cleanEmail) as { id: number; phone: string; is_active: number } | undefined;
+    const users = await loadRows(COLLECTIONS.users);
+    const userRow = users.find((u) => String(u.email).toLowerCase() === cleanEmail);
 
-    if (!userRow || !userRow.is_active || !userRow.phone || userRow.phone !== cleanPhone) {
+    if (!userRow || !userRow.is_active || !userRow.phone || String(userRow.phone) !== cleanPhone) {
       res.status(400).json({ error: 'Email and registered phone number did not match an active account.' });
       return;
     }
@@ -318,10 +340,18 @@ app.post('/api/auth/forgot-password', rateLimitAuth, (req, res) => {
     const tokenHash = crypto.createHash('sha256').update(resetCode).digest('hex');
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
-    db.prepare(`UPDATE password_reset_tokens SET used = 1 WHERE user_id = ? AND used = 0`).run(userRow.id);
-    db.prepare(
-      `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES (?, ?, ?)`
-    ).run(userRow.id, tokenHash, expiresAt);
+    await patchWhere(
+      COLLECTIONS.passwordResetTokens,
+      (t) => Number(t.user_id) === Number(userRow.id) && Number(t.used) === 0,
+      { used: 1 }
+    );
+    await insertRow(COLLECTIONS.passwordResetTokens, {
+      user_id: Number(userRow.id),
+      token_hash: tokenHash,
+      expires_at: expiresAt,
+      used: 0,
+      created_at: sqlNow(),
+    });
 
     res.json({
       message: 'Identity verified. Use the one-time reset code below within 15 minutes.',
@@ -333,7 +363,7 @@ app.post('/api/auth/forgot-password', rateLimitAuth, (req, res) => {
   }
 });
 
-app.post('/api/auth/reset-password', (req, res) => {
+app.post('/api/auth/reset-password', async (req, res) => {
   try {
     const { email, resetCode, newPassword } = req.body ?? {};
     if (!email || !resetCode || !newPassword) {
@@ -346,9 +376,8 @@ app.post('/api/auth/reset-password', (req, res) => {
     }
 
     const cleanEmail = String(email).trim().toLowerCase();
-    const userRow = db.prepare(`SELECT id FROM users WHERE lower(email) = ?`).get(cleanEmail) as
-      | { id: number }
-      | undefined;
+    const users = await loadRows(COLLECTIONS.users);
+    const userRow = users.find((u) => String(u.email).toLowerCase() === cleanEmail);
 
     if (!userRow) {
       res.status(400).json({ error: 'Invalid email or reset code.' });
@@ -356,32 +385,22 @@ app.post('/api/auth/reset-password', (req, res) => {
     }
 
     const tokenHash = crypto.createHash('sha256').update(String(resetCode).trim()).digest('hex');
-    const tokenRow = db
-      .prepare(
-        `SELECT id, expires_at, used FROM password_reset_tokens
-         WHERE user_id = ? AND token_hash = ? AND used = 0
-         ORDER BY id DESC LIMIT 1`
-      )
-      .get(userRow.id, tokenHash) as { id: number; expires_at: string; used: number } | undefined;
+    const tokens = (await loadRows(COLLECTIONS.passwordResetTokens))
+      .filter((t) => Number(t.user_id) === Number(userRow.id) && String(t.token_hash) === tokenHash && Number(t.used) === 0)
+      .sort(byIdDesc);
+    const tokenRow = tokens[0];
 
-    if (!tokenRow || new Date(tokenRow.expires_at).getTime() < Date.now()) {
+    if (!tokenRow || new Date(String(tokenRow.expires_at)).getTime() < Date.now()) {
       res.status(400).json({ error: 'Reset code is invalid or expired.' });
       return;
     }
 
-    db.exec('BEGIN');
-    try {
-      db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(
-        hashPassword(String(newPassword)),
-        userRow.id
-      );
-      db.prepare(`UPDATE password_reset_tokens SET used = 1 WHERE id = ?`).run(tokenRow.id);
-      db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userRow.id);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    await updateRow(COLLECTIONS.users, userRow.id, { password_hash: hashPassword(String(newPassword)) });
+    await updateRow(COLLECTIONS.passwordResetTokens, tokenRow.id, { used: 1 });
+    await deleteRows(
+      COLLECTIONS.sessions,
+      (await loadRows(COLLECTIONS.sessions)).filter((s) => Number(s.user_id) === Number(userRow.id)).map((s) => s.id)
+    );
 
     res.json({ message: 'Password reset successfully. You can now sign in with your new password.' });
   } catch (err) {
@@ -392,113 +411,96 @@ app.post('/api/auth/reset-password', (req, res) => {
 
 // -------------------- DASHBOARDS --------------------
 
-app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), (_req, res) => {
+app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), async (_req, res) => {
   try {
-    syncMembershipStatusesAndNotify();
+    await syncMembershipStatusesAndNotify();
     const today = todayISO();
     const in14Days = addDaysISO(today, 14);
 
-    const counts = db
-      .prepare(
-        `SELECT
-           COUNT(*) as totalMembers,
-           SUM(CASE WHEN membership_status = 'Active' THEN 1 ELSE 0 END) as activeMembers,
-           SUM(CASE WHEN membership_status = 'Expired' THEN 1 ELSE 0 END) as expiredMembers,
-           SUM(CASE WHEN membership_status = 'Pending' THEN 1 ELSE 0 END) as pendingMembers
-         FROM members`
-      )
-      .get() as Record<string, number>;
+    const [members, trainers, attendance, payments, plans, users] = await Promise.all([
+      loadRows(COLLECTIONS.members),
+      loadRows(COLLECTIONS.trainers),
+      loadRows(COLLECTIONS.attendance),
+      loadRows(COLLECTIONS.payments),
+      loadRows(COLLECTIONS.plans),
+      loadRows(COLLECTIONS.users),
+    ]);
 
-    const trainerCount = (db.prepare(`SELECT COUNT(*) as cnt FROM trainers`).get() as { cnt: number }).cnt;
-    const todayAttendance = (
-      db.prepare(`SELECT COUNT(*) as cnt FROM attendance WHERE date = ?`).get(today) as { cnt: number }
-    ).cnt;
+    const userById = new Map(users.map((u) => [Number(u.id), u]));
+    const planById = new Map(plans.map((p) => [Number(p.id), p]));
 
-    const paymentStats = db
-      .prepare(
-        `SELECT
-           COALESCE(SUM(CASE WHEN status = 'Completed' THEN amount ELSE 0 END), 0) as totalRevenue,
-           COALESCE(SUM(CASE WHEN status = 'Pending' THEN amount ELSE 0 END), 0) as pendingAmount,
-           SUM(CASE WHEN status = 'Pending' THEN 1 ELSE 0 END) as pendingCount
-         FROM payments`
-      )
-      .get() as { totalRevenue: number; pendingAmount: number; pendingCount: number };
+    const counts = {
+      totalMembers: members.length,
+      activeMembers: members.filter((m) => m.membership_status === 'Active').length,
+      expiredMembers: members.filter((m) => m.membership_status === 'Expired').length,
+      pendingMembers: members.filter((m) => m.membership_status === 'Pending').length,
+    };
+    const todayAttendance = attendance.filter((a) => String(a.date) === today).length;
 
-    const upcomingExpirations = db
-      .prepare(
-        `SELECT m.id, m.member_code, u.full_name, u.email, u.phone,
-                p.name as plan_name, m.membership_end_date, m.membership_status
-         FROM members m
-         JOIN users u ON u.id = m.user_id
-         LEFT JOIN membership_plans p ON p.id = m.plan_id
-         WHERE m.membership_status = 'Active'
-           AND m.membership_end_date IS NOT NULL
-           AND m.membership_end_date BETWEEN ? AND ?
-         ORDER BY m.membership_end_date ASC
-         LIMIT 8`
-      )
-      .all(today, in14Days);
+    const paymentStats = {
+      totalRevenue: payments.filter((p) => p.status === 'Completed').reduce((s, p) => s + Number(p.amount || 0), 0),
+      pendingAmount: payments.filter((p) => p.status === 'Pending').reduce((s, p) => s + Number(p.amount || 0), 0),
+      pendingCount: payments.filter((p) => p.status === 'Pending').length,
+    };
 
-    const recentRegistrations = db
-      .prepare(
-        `SELECT m.id, m.member_code, u.full_name, u.email, m.joining_date, m.membership_status,
-                p.name as plan_name
-         FROM members m
-         JOIN users u ON u.id = m.user_id
-         LEFT JOIN membership_plans p ON p.id = m.plan_id
-         ORDER BY m.id DESC
-         LIMIT 5`
-      )
-      .all();
+    const upcomingExpirations = members
+      .filter((m) => m.membership_status === 'Active' && m.membership_end_date && String(m.membership_end_date) >= today && String(m.membership_end_date) <= in14Days)
+      .sort((a, b) => String(a.membership_end_date).localeCompare(String(b.membership_end_date)))
+      .slice(0, 8)
+      .map((m) => {
+        const u = userById.get(Number(m.user_id));
+        const p = planById.get(Number(m.plan_id));
+        return { id: m.id, member_code: m.member_code, full_name: u?.full_name, email: u?.email, phone: u?.phone, plan_name: p?.name ?? null, membership_end_date: m.membership_end_date, membership_status: m.membership_status };
+      });
 
-    const recentPayments = db
-      .prepare(
-        `SELECT py.id, py.receipt_number, py.amount, py.payment_date, py.payment_method, py.status,
-                u.full_name as member_name, m.member_code, p.name as plan_name
-         FROM payments py
-         JOIN members m ON m.id = py.member_id
-         JOIN users u ON u.id = m.user_id
-         LEFT JOIN membership_plans p ON p.id = py.plan_id
-         ORDER BY py.id DESC
-         LIMIT 6`
-      )
-      .all();
+    const recentRegistrations = [...members]
+      .sort(byIdDesc)
+      .slice(0, 5)
+      .map((m) => {
+        const u = userById.get(Number(m.user_id));
+        const p = planById.get(Number(m.plan_id));
+        return { id: m.id, member_code: m.member_code, full_name: u?.full_name, email: u?.email, joining_date: m.joining_date, membership_status: m.membership_status, plan_name: p?.name ?? null };
+      });
 
-    // Attendance last 7 days
+    const recentPayments = [...payments]
+      .sort(byIdDesc)
+      .slice(0, 6)
+      .map((py) => {
+        const m = members.find((x) => Number(x.id) === Number(py.member_id));
+        const u = m ? userById.get(Number(m.user_id)) : null;
+        const p = planById.get(Number(py.plan_id));
+        return { id: py.id, receipt_number: py.receipt_number, amount: py.amount, payment_date: py.payment_date, payment_method: py.payment_method, status: py.status, member_name: u?.full_name, member_code: m?.member_code, plan_name: p?.name ?? null };
+      });
+
     const attendanceSeries = [];
     for (let i = 6; i >= 0; i--) {
       const d = addDaysISO(today, -i);
-      const r = db.prepare(`SELECT COUNT(*) as cnt FROM attendance WHERE date = ?`).get(d) as { cnt: number };
-      attendanceSeries.push({ date: d, label: d.slice(5), count: r.cnt });
+      attendanceSeries.push({ date: d, label: d.slice(5), count: attendance.filter((a) => String(a.date) === d).length });
     }
 
-    // Revenue by payment method
-    const revenueByMethod = db
-      .prepare(
-        `SELECT payment_method as method, COALESCE(SUM(amount), 0) as total, COUNT(*) as count
-         FROM payments
-         WHERE status = 'Completed'
-         GROUP BY payment_method`
-      )
-      .all();
+    const byMethod = new Map<string, { method: string; total: number; count: number }>();
+    for (const py of payments.filter((p) => p.status === 'Completed')) {
+      const method = String(py.payment_method);
+      const cur = byMethod.get(method) || { method, total: 0, count: 0 };
+      cur.total += Number(py.amount || 0);
+      cur.count += 1;
+      byMethod.set(method, cur);
+    }
 
     res.json({
       kpis: {
-        totalMembers: counts.totalMembers || 0,
-        activeMembers: counts.activeMembers || 0,
-        expiredMembers: counts.expiredMembers || 0,
-        pendingMembers: counts.pendingMembers || 0,
-        totalTrainers: trainerCount,
+        ...counts,
+        totalTrainers: trainers.length,
         todayAttendance,
-        totalRevenue: paymentStats.totalRevenue || 0,
-        pendingPaymentsAmount: paymentStats.pendingAmount || 0,
-        pendingPaymentsCount: paymentStats.pendingCount || 0,
+        totalRevenue: paymentStats.totalRevenue,
+        pendingPaymentsAmount: paymentStats.pendingAmount,
+        pendingPaymentsCount: paymentStats.pendingCount,
       },
       upcomingExpirations,
       recentRegistrations,
       recentPayments,
       attendanceSeries,
-      revenueByMethod,
+      revenueByMethod: Array.from(byMethod.values()),
     });
   } catch (err) {
     console.error('Admin dashboard error:', err);
@@ -506,9 +508,9 @@ app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), (_req, res) =
   }
 });
 
-app.get('/api/dashboard/trainer', requireAuth, requireRole('trainer', 'admin'), (req: AuthRequest, res) => {
+app.get('/api/dashboard/trainer', requireAuth, requireRole('trainer', 'admin'), async (req: AuthRequest, res) => {
   try {
-    syncMembershipStatusesAndNotify();
+    await syncMembershipStatusesAndNotify();
     const today = todayISO();
     const in14Days = addDaysISO(today, 14);
 
@@ -516,73 +518,72 @@ app.get('/api/dashboard/trainer', requireAuth, requireRole('trainer', 'admin'), 
     if (!trainerId && req.user!.role === 'admin' && req.query.trainerId) {
       trainerId = Number(req.query.trainerId);
     }
-
-    const trainerProfile = trainerId
-      ? db
-          .prepare(
-            `SELECT t.id, u.full_name, u.email, u.phone, u.avatar_url, t.specialization, t.experience_years, t.bio
-             FROM trainers t JOIN users u ON u.id = t.user_id WHERE t.id = ?`
-          )
-          .get(trainerId)
-      : null;
-
-    if (!trainerProfile) {
+    if (!trainerId) {
       res.status(404).json({ error: 'Trainer profile not found.' });
       return;
     }
 
-    const assignedMembers = db
-      .prepare(
-        `SELECT m.id, m.member_code, u.full_name, u.email, u.phone, m.age, m.gender,
-                m.membership_status, m.membership_end_date, p.name as plan_name,
-                (SELECT fp.weight_kg FROM fitness_progress fp WHERE fp.member_id = m.id ORDER BY fp.recorded_date DESC, fp.id DESC LIMIT 1) as latest_weight,
-                (SELECT fp.bmi FROM fitness_progress fp WHERE fp.member_id = m.id ORDER BY fp.recorded_date DESC, fp.id DESC LIMIT 1) as latest_bmi
-         FROM members m
-         JOIN users u ON u.id = m.user_id
-         LEFT JOIN membership_plans p ON p.id = m.plan_id
-         WHERE m.trainer_id = ?
-         ORDER BY u.full_name ASC`
-      )
-      .all(trainerId);
+    const [trainer, users, members, plans, attendance, workouts, diets, progress] = await Promise.all([
+      getTrainerById(Number(trainerId)),
+      loadRows(COLLECTIONS.users),
+      loadRows(COLLECTIONS.members),
+      loadRows(COLLECTIONS.plans),
+      loadRows(COLLECTIONS.attendance),
+      loadRows(COLLECTIONS.workouts),
+      loadRows(COLLECTIONS.diets),
+      loadRows(COLLECTIONS.progress),
+    ]);
+    if (!trainer) {
+      res.status(404).json({ error: 'Trainer profile not found.' });
+      return;
+    }
+    const trainerUser = users.find((u) => Number(u.id) === Number(trainer.user_id));
+    const userById = new Map(users.map((u) => [Number(u.id), u]));
+    const planById = new Map(plans.map((p) => [Number(p.id), p]));
 
-    const todayAttendance = db
-      .prepare(
-        `SELECT a.id, a.member_id, a.date, a.check_in_time, a.check_out_time, u.full_name, m.member_code
-         FROM attendance a
-         JOIN members m ON m.id = a.member_id
-         JOIN users u ON u.id = m.user_id
-         WHERE m.trainer_id = ? AND a.date = ?
-         ORDER BY a.check_in_time DESC`
-      )
-      .all(trainerId, today);
+    const assignedMembers = members
+      .filter((m) => Number(m.trainer_id) === Number(trainerId))
+      .sort((a, b) => String(userById.get(Number(a.user_id))?.full_name || '').localeCompare(String(userById.get(Number(b.user_id))?.full_name || '')))
+      .map((m) => {
+        const u = userById.get(Number(m.user_id));
+        const p = planById.get(Number(m.plan_id));
+        const memberProgress = progress.filter((fp) => Number(fp.member_id) === Number(m.id)).sort((a, b) => String(a.recorded_date).localeCompare(String(b.recorded_date)) || Number(a.id) - Number(b.id));
+        const latest = memberProgress[memberProgress.length - 1];
+        return {
+          id: m.id, member_code: m.member_code, full_name: u?.full_name, email: u?.email, phone: u?.phone,
+          age: m.age, gender: m.gender, membership_status: m.membership_status, membership_end_date: m.membership_end_date,
+          plan_name: p?.name ?? null, latest_weight: latest?.weight_kg ?? null, latest_bmi: latest?.bmi ?? null,
+        };
+      });
 
-    const workoutCount = (
-      db.prepare(`SELECT COUNT(*) as cnt FROM workout_plans WHERE trainer_id = ?`).get(trainerId) as { cnt: number }
-    ).cnt;
-    const dietCount = (
-      db.prepare(`SELECT COUNT(*) as cnt FROM diet_plans WHERE trainer_id = ?`).get(trainerId) as { cnt: number }
-    ).cnt;
+    const todayAttendance = attendance
+      .filter((a) => String(a.date) === today && members.some((m) => Number(m.id) === Number(a.member_id) && Number(m.trainer_id) === Number(trainerId)))
+      .sort((a, b) => String(b.check_in_time).localeCompare(String(a.check_in_time)))
+      .map((a) => {
+        const m = members.find((x) => Number(x.id) === Number(a.member_id));
+        const u = m ? userById.get(Number(m.user_id)) : null;
+        return { id: a.id, member_id: a.member_id, date: a.date, check_in_time: a.check_in_time, check_out_time: a.check_out_time, full_name: u?.full_name, member_code: m?.member_code };
+      });
 
-    const upcomingExpirations = db
-      .prepare(
-        `SELECT m.id, m.member_code, u.full_name, p.name as plan_name, m.membership_end_date, m.membership_status
-         FROM members m
-         JOIN users u ON u.id = m.user_id
-         LEFT JOIN membership_plans p ON p.id = m.plan_id
-         WHERE m.trainer_id = ?
-           AND m.membership_end_date IS NOT NULL
-           AND m.membership_end_date <= ?
-         ORDER BY m.membership_end_date ASC`
-      )
-      .all(trainerId, in14Days);
+    const upcomingExpirations = members
+      .filter((m) => Number(m.trainer_id) === Number(trainerId) && m.membership_end_date && String(m.membership_end_date) <= in14Days)
+      .sort((a, b) => String(a.membership_end_date).localeCompare(String(b.membership_end_date)))
+      .map((m) => {
+        const u = userById.get(Number(m.user_id));
+        const p = planById.get(Number(m.plan_id));
+        return { id: m.id, member_code: m.member_code, full_name: u?.full_name, plan_name: p?.name ?? null, membership_end_date: m.membership_end_date, membership_status: m.membership_status };
+      });
 
     res.json({
-      trainer: trainerProfile,
+      trainer: {
+        id: trainer.id, full_name: trainerUser?.full_name, email: trainerUser?.email, phone: trainerUser?.phone,
+        avatar_url: trainerUser?.avatar_url, specialization: trainer.specialization, experience_years: trainer.experience_years, bio: trainer.bio,
+      },
       kpis: {
         assignedMembers: assignedMembers.length,
         todayAttendance: todayAttendance.length,
-        assignedWorkouts: workoutCount,
-        assignedDiets: dietCount,
+        assignedWorkouts: workouts.filter((w) => Number(w.trainer_id) === Number(trainerId)).length,
+        assignedDiets: diets.filter((d) => Number(d.trainer_id) === Number(trainerId)).length,
       },
       assignedMembers,
       todayAttendance,
@@ -594,87 +595,85 @@ app.get('/api/dashboard/trainer', requireAuth, requireRole('trainer', 'admin'), 
   }
 });
 
-app.get('/api/dashboard/member', requireAuth, requireRole('member'), (req: AuthRequest, res) => {
+app.get('/api/dashboard/member', requireAuth, requireRole('member'), async (req: AuthRequest, res) => {
   try {
-    syncMembershipStatusesAndNotify();
+    await syncMembershipStatusesAndNotify();
     const memberId = req.user!.member_id;
     if (!memberId) {
       res.status(404).json({ error: 'Member profile not found.' });
       return;
     }
 
-    const member = db
-      .prepare(
-        `SELECT m.*, u.full_name, u.email, u.username, u.phone, u.avatar_url,
-                p.name as plan_name, p.duration_days as plan_duration, p.price as plan_price, p.benefits as plan_benefits,
-                tu.full_name as trainer_name, tu.email as trainer_email, tu.phone as trainer_phone,
-                t.specialization as trainer_specialization, t.experience_years as trainer_experience
-         FROM members m
-         JOIN users u ON u.id = m.user_id
-         LEFT JOIN membership_plans p ON p.id = m.plan_id
-         LEFT JOIN trainers t ON t.id = m.trainer_id
-         LEFT JOIN users tu ON tu.id = t.user_id
-         WHERE m.id = ?`
-      )
-      .get(memberId);
+    const [member, users, plans, trainers, payments, workouts, diets, attendance, progress, notifications] = await Promise.all([
+      getMemberById(Number(memberId)),
+      loadRows(COLLECTIONS.users),
+      loadRows(COLLECTIONS.plans),
+      loadRows(COLLECTIONS.trainers),
+      loadRows(COLLECTIONS.payments),
+      loadRows(COLLECTIONS.workouts),
+      loadRows(COLLECTIONS.diets),
+      loadRows(COLLECTIONS.attendance),
+      loadRows(COLLECTIONS.progress),
+      loadRows(COLLECTIONS.notifications),
+    ]);
+    if (!member) {
+      res.status(404).json({ error: 'Member profile not found.' });
+      return;
+    }
+    const user = users.find((u) => Number(u.id) === Number(member.user_id));
+    const plan = plans.find((p) => Number(p.id) === Number(member.plan_id));
+    const trainer = trainers.find((t) => Number(t.id) === Number(member.trainer_id));
+    const trainerUser = trainer ? users.find((u) => Number(u.id) === Number(trainer.user_id)) : null;
+    const userById = new Map(users.map((u) => [Number(u.id), u]));
+    const trainerById = new Map(trainers.map((t) => [Number(t.id), t]));
 
-    const payments = db
-      .prepare(
-        `SELECT py.*, p.name as plan_name
-         FROM payments py
-         LEFT JOIN membership_plans p ON p.id = py.plan_id
-         WHERE py.member_id = ?
-         ORDER BY py.payment_date DESC, py.id DESC`
-      )
-      .all(memberId);
+    const memberPayload = {
+      ...member,
+      full_name: user?.full_name, email: user?.email, username: user?.username, phone: user?.phone, avatar_url: user?.avatar_url,
+      plan_name: plan?.name ?? null, plan_duration: plan?.duration_days ?? null, plan_price: plan?.price ?? null, plan_benefits: plan?.benefits ?? null,
+      trainer_name: trainerUser?.full_name ?? null, trainer_email: trainerUser?.email ?? null, trainer_phone: trainerUser?.phone ?? null,
+      trainer_specialization: trainer?.specialization ?? null, trainer_experience: trainer?.experience_years ?? null,
+    };
 
-    const workouts = db
-      .prepare(
-        `SELECT w.*, tu.full_name as trainer_name
-         FROM workout_plans w
-         JOIN trainers t ON t.id = w.trainer_id
-         JOIN users tu ON tu.id = t.user_id
-         WHERE w.member_id = ?
-         ORDER BY w.is_completed ASC, w.id DESC`
-      )
-      .all(memberId);
+    const myPayments = payments
+      .filter((p) => Number(p.member_id) === Number(memberId))
+      .sort((a, b) => String(b.payment_date).localeCompare(String(a.payment_date)) || Number(b.id) - Number(a.id))
+      .map((p) => ({ ...p, plan_name: plans.find((pl) => Number(pl.id) === Number(p.plan_id))?.name ?? null }));
 
-    const diets = db
-      .prepare(
-        `SELECT d.*, tu.full_name as trainer_name
-         FROM diet_plans d
-         JOIN trainers t ON t.id = d.trainer_id
-         JOIN users tu ON tu.id = t.user_id
-         WHERE d.member_id = ?
-         ORDER BY CASE d.meal_category
-           WHEN 'Breakfast' THEN 1
-           WHEN 'Lunch' THEN 2
-           WHEN 'Snacks' THEN 3
-           ELSE 4 END, d.id DESC`
-      )
-      .all(memberId);
+    const myWorkouts = workouts
+      .filter((w) => Number(w.member_id) === Number(memberId))
+      .sort((a, b) => Number(a.is_completed || 0) - Number(b.is_completed || 0) || Number(b.id) - Number(a.id))
+      .map((w) => {
+        const t = trainerById.get(Number(w.trainer_id));
+        const tu = t ? userById.get(Number(t.user_id)) : null;
+        return { ...w, trainer_name: tu?.full_name ?? null };
+      });
 
-    const attendance = db
-      .prepare(`SELECT * FROM attendance WHERE member_id = ? ORDER BY date DESC LIMIT 30`)
-      .all(memberId);
+    const mealOrder: Record<string, number> = { Breakfast: 1, Lunch: 2, Snacks: 3, Dinner: 4 };
+    const myDiets = diets
+      .filter((d) => Number(d.member_id) === Number(memberId))
+      .sort((a, b) => (mealOrder[String(a.meal_category)] || 9) - (mealOrder[String(b.meal_category)] || 9) || Number(b.id) - Number(a.id))
+      .map((d) => {
+        const t = trainerById.get(Number(d.trainer_id));
+        const tu = t ? userById.get(Number(t.user_id)) : null;
+        return { ...d, trainer_name: tu?.full_name ?? null };
+      });
 
-    const progress = db
-      .prepare(`SELECT * FROM fitness_progress WHERE member_id = ? ORDER BY recorded_date ASC, id ASC`)
-      .all(memberId);
+    const myAttendance = attendance
+      .filter((a) => Number(a.member_id) === Number(memberId))
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)) || Number(b.id) - Number(a.id))
+      .slice(0, 30);
 
-    const notifications = db
-      .prepare(`SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 30`)
-      .all(req.user!.id);
+    const myProgress = progress
+      .filter((p) => Number(p.member_id) === Number(memberId))
+      .sort((a: DbRow, b: DbRow) => String(a.recorded_date).localeCompare(String(b.recorded_date)) || Number(a.id) - Number(b.id));
 
-    res.json({
-      member,
-      payments,
-      workouts,
-      diets,
-      attendance,
-      progress,
-      notifications,
-    });
+    const myNotifications = notifications
+      .filter((n) => Number(n.user_id) === Number(req.user!.id))
+      .sort(byIdDesc)
+      .slice(0, 30);
+
+    res.json({ member: memberPayload, payments: myPayments, workouts: myWorkouts, diets: myDiets, attendance: myAttendance, progress: myProgress, notifications: myNotifications });
   } catch (err) {
     console.error('Member dashboard error:', err);
     res.status(500).json({ error: 'Failed to load member dashboard.' });
@@ -683,9 +682,9 @@ app.get('/api/dashboard/member', requireAuth, requireRole('member'), (req: AuthR
 
 // -------------------- MEMBERS MANAGEMENT --------------------
 
-app.get('/api/members', requireAuth, requireRole('admin', 'trainer'), (req: AuthRequest, res) => {
+app.get('/api/members', requireAuth, requireRole('admin', 'trainer'), async (req: AuthRequest, res) => {
   try {
-    syncMembershipStatusesAndNotify();
+    await syncMembershipStatusesAndNotify();
     const q = String(req.query.q || '').trim().toLowerCase();
     const status = String(req.query.status || '').trim();
     const sortBy = String(req.query.sortBy || 'id');
@@ -693,95 +692,74 @@ app.get('/api/members', requireAuth, requireRole('admin', 'trainer'), (req: Auth
     const page = parsePositiveInt(req.query.page, 1);
     const pageSize = Math.min(50, parsePositiveInt(req.query.pageSize, 10));
 
-    const whereClauses: string[] = [];
-    const params: (string | number)[] = [];
+    const [members, users, plans, trainers] = await Promise.all([
+      loadRows(COLLECTIONS.members),
+      loadRows(COLLECTIONS.users),
+      loadRows(COLLECTIONS.plans),
+      loadRows(COLLECTIONS.trainers),
+    ]);
+    const userById = new Map(users.map((u) => [Number(u.id), u]));
+    const planById = new Map(plans.map((p) => [Number(p.id), p]));
+    const trainerById = new Map(trainers.map((t) => [Number(t.id), t]));
+
+    let items: DbRow[] = members.map((m) => {
+      const u = userById.get(Number(m.user_id));
+      const plan = planById.get(Number(m.plan_id));
+      const trainer = trainerById.get(Number(m.trainer_id));
+      const trainerUser = trainer ? userById.get(Number(trainer.user_id)) : null;
+      return {
+        ...m,
+        full_name: u?.full_name,
+        email: u?.email,
+        username: u?.username,
+        phone: u?.phone,
+        avatar_url: u?.avatar_url,
+        plan_name: plan?.name ?? null,
+        plan_price: plan?.price ?? null,
+        plan_duration: plan?.duration_days ?? null,
+        trainer_name: trainerUser?.full_name ?? null,
+      };
+    });
 
     if (req.user!.role === 'trainer') {
-      whereClauses.push('m.trainer_id = ?');
-      params.push(req.user!.trainer_id ?? -1);
+      items = items.filter((m) => Number(m.trainer_id) === Number(req.user!.trainer_id ?? -1));
     } else if (req.query.trainerId) {
-      whereClauses.push('m.trainer_id = ?');
-      params.push(Number(req.query.trainerId));
+      items = items.filter((m) => Number(m.trainer_id) === Number(req.query.trainerId));
     }
 
     if (status && ['Active', 'Expired', 'Pending'].includes(status)) {
-      whereClauses.push('m.membership_status = ?');
-      params.push(status);
+      items = items.filter((m) => m.membership_status === status);
     }
-
     if (q) {
-      whereClauses.push('(lower(u.full_name) LIKE ? OR lower(u.email) LIKE ? OR lower(m.member_code) LIKE ? OR lower(u.phone) LIKE ?)');
-      const like = `%${q}%`;
-      params.push(like, like, like, like);
+      items = items.filter((m) => includesText(m.full_name, q) || includesText(m.email, q) || includesText(m.member_code, q) || includesText(m.phone, q));
     }
 
-    const whereSQL = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
-    const sortColumnMap: Record<string, string> = {
-      name: 'u.full_name',
-      joining_date: 'm.joining_date',
-      membership_end_date: 'm.membership_end_date',
-      status: 'm.membership_status',
-      id: 'm.id',
-    };
-    const orderCol = sortColumnMap[sortBy] || 'm.id';
+    const sortColumnMap: Record<string, string> = { name: 'full_name', joining_date: 'joining_date', membership_end_date: 'membership_end_date', status: 'membership_status', id: 'id' };
+    const orderCol = sortColumnMap[sortBy] || 'id';
+    items = sortByField(items, orderCol, sortDir);
 
-    const countRow = db
-      .prepare(`SELECT COUNT(*) as total FROM members m JOIN users u ON u.id = m.user_id ${whereSQL}`)
-      .get(...params) as { total: number };
-
+    const total = items.length;
     const offset = (page - 1) * pageSize;
-    const rows = db
-      .prepare(
-        `SELECT m.*, u.full_name, u.email, u.username, u.phone, u.avatar_url,
-                p.name as plan_name, p.price as plan_price, p.duration_days as plan_duration,
-                tu.full_name as trainer_name
-         FROM members m
-         JOIN users u ON u.id = m.user_id
-         LEFT JOIN membership_plans p ON p.id = m.plan_id
-         LEFT JOIN trainers t ON t.id = m.trainer_id
-         LEFT JOIN users tu ON tu.id = t.user_id
-         ${whereSQL}
-         ORDER BY ${orderCol} ${sortDir}
-         LIMIT ? OFFSET ?`
-      )
-      .all(...params, pageSize, offset);
+    const paged = items.slice(offset, offset + pageSize);
 
-    res.json({
-      items: rows,
-      total: countRow.total,
-      page,
-      pageSize,
-      totalPages: Math.max(1, Math.ceil(countRow.total / pageSize)),
-    });
+    res.json({ items: paged, total, page, pageSize, totalPages: Math.max(1, Math.ceil(total / pageSize)) });
   } catch (err) {
     console.error('List members error:', err);
     res.status(500).json({ error: 'Failed to load members.' });
   }
 });
 
-app.post('/api/members', requireAuth, requireRole('admin'), (req, res) => {
+app.post('/api/members', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const {
-      full_name,
-      email,
-      phone,
-      password,
-      age,
-      gender,
-      address,
-      joining_date,
-      trainer_id,
-      plan_id,
-    } = req.body ?? {};
-
+    const { full_name, email, phone, password, age, gender, address, joining_date, trainer_id, plan_id } = req.body ?? {};
     if (!full_name || !email) {
       res.status(400).json({ error: 'Member name and email are required.' });
       return;
     }
 
     const cleanEmail = String(email).trim().toLowerCase();
-    const existing = db.prepare(`SELECT id FROM users WHERE lower(email) = ?`).get(cleanEmail);
-    if (existing) {
+    const users = await loadRows(COLLECTIONS.users);
+    if (users.find((u) => String(u.email).toLowerCase() === cleanEmail)) {
       res.status(409).json({ error: 'A user with this email already exists.' });
       return;
     }
@@ -794,136 +772,122 @@ app.post('/api/members', requireAuth, requireRole('admin'), (req, res) => {
     let startDate: string | null = null;
     let endDate: string | null = null;
     let status: 'Active' | 'Pending' = 'Pending';
-
+    let planRow: DbRow | null = null;
     if (plan_id) {
-      const plan = db.prepare(`SELECT id, duration_days, name FROM membership_plans WHERE id = ?`).get(Number(plan_id)) as
-        | { id: number; duration_days: number; name: string }
-        | undefined;
-      if (plan) {
+      planRow = await getPlanById(Number(plan_id));
+      if (planRow) {
         startDate = joinDate;
-        endDate = addDaysISO(joinDate, plan.duration_days);
+        endDate = addDaysISO(joinDate, Number(planRow.duration_days));
         status = 'Active';
       }
     }
 
-    db.exec('BEGIN');
-    try {
-      const uRes = db
-        .prepare(
-          `INSERT INTO users (email, username, password_hash, role, full_name, phone) VALUES (?, ?, ?, 'member', ?, ?)`
-        )
-        .run(cleanEmail, username, hashPassword(rawPass), String(full_name).trim(), String(phone || '').trim());
-      const userId = Number(uRes.lastInsertRowid);
-      const memberCode = generateMemberCode();
+    const userId = await insertRow(COLLECTIONS.users, {
+      email: cleanEmail,
+      username,
+      password_hash: hashPassword(rawPass),
+      role: 'member',
+      full_name: String(full_name).trim(),
+      phone: String(phone || '').trim(),
+      avatar_url: '',
+      is_active: 1,
+      created_at: sqlNow(),
+    });
+    const memberId = await nextId(COLLECTIONS.members);
+    const memberCode = memberCodeForId(memberId);
+    await setRowWithId(COLLECTIONS.members, memberId, {
+      user_id: userId,
+      member_code: memberCode,
+      age: Math.max(14, Math.min(100, Number(age) || 25)),
+      gender: ['Male', 'Female', 'Other'].includes(gender) ? gender : 'Other',
+      address: String(address || '').trim(),
+      joining_date: joinDate,
+      trainer_id: trainer_id ? Number(trainer_id) : null,
+      plan_id: plan_id ? Number(plan_id) : null,
+      membership_start_date: startDate,
+      membership_end_date: endDate,
+      membership_status: status,
+      created_at: sqlNow(),
+    });
 
-      const mRes = db
-        .prepare(
-          `INSERT INTO members (user_id, member_code, age, gender, address, joining_date, trainer_id, plan_id, membership_start_date, membership_end_date, membership_status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          userId,
-          memberCode,
-          Math.max(14, Math.min(100, Number(age) || 25)),
-          ['Male', 'Female', 'Other'].includes(gender) ? gender : 'Other',
-          String(address || '').trim(),
-          joinDate,
-          trainer_id ? Number(trainer_id) : null,
-          plan_id ? Number(plan_id) : null,
-          startDate,
-          endDate,
-          status
-        );
-
-      createNotification(
-        userId,
-        'Membership Profile Created',
-        `Welcome ${String(full_name).trim()}! Your member ID is ${memberCode}.`,
-        'membership'
-      );
-
-      db.exec('COMMIT');
-      res.status(201).json({ id: Number(mRes.lastInsertRowid), member_code: memberCode });
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    await createNotification(userId, 'Membership Profile Created', `Welcome ${String(full_name).trim()}! Your member ID is ${memberCode}.`, 'membership');
+    res.status(201).json({ id: memberId, member_code: memberCode });
   } catch (err) {
     console.error('Create member error:', err);
     res.status(500).json({ error: 'Failed to create member.' });
   }
 });
 
-app.patch('/api/members/:id', requireAuth, requireRole('admin'), (req, res) => {
+app.patch('/api/members/:id', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const memberId = Number(req.params.id);
-    const existing = db.prepare(`SELECT user_id FROM members WHERE id = ?`).get(memberId) as
-      | { user_id: number }
-      | undefined;
+    const existing = await getMemberById(memberId);
     if (!existing) {
       res.status(404).json({ error: 'Member not found.' });
       return;
     }
 
-    const { full_name, email, phone, age, gender, address, joining_date, trainer_id, membership_status } =
-      req.body ?? {};
-
-    db.exec('BEGIN');
-    try {
-      if (full_name || email || phone !== undefined) {
-        const userCur = db.prepare(`SELECT full_name, email, phone FROM users WHERE id = ?`).get(existing.user_id) as {
-          full_name: string;
-          email: string;
-          phone: string;
-        };
-        db.prepare(`UPDATE users SET full_name = ?, email = ?, phone = ? WHERE id = ?`).run(
-          full_name ? String(full_name).trim() : userCur.full_name,
-          email ? String(email).trim().toLowerCase() : userCur.email,
-          phone !== undefined ? String(phone).trim() : userCur.phone,
-          existing.user_id
-        );
-      }
-
-      const memCur = db.prepare(`SELECT * FROM members WHERE id = ?`).get(memberId) as Record<string, any>;
-      const validStatus = ['Active', 'Expired', 'Pending'].includes(membership_status)
-        ? membership_status
-        : memCur.membership_status;
-
-      db.prepare(
-        `UPDATE members SET age = ?, gender = ?, address = ?, joining_date = ?, trainer_id = ?, membership_status = ? WHERE id = ?`
-      ).run(
-        age ? Math.max(14, Math.min(100, Number(age))) : memCur.age,
-        ['Male', 'Female', 'Other'].includes(gender) ? gender : memCur.gender,
-        address !== undefined ? String(address).trim() : memCur.address,
-        joining_date || memCur.joining_date,
-        trainer_id === '' || trainer_id === null ? null : trainer_id ? Number(trainer_id) : memCur.trainer_id,
-        validStatus,
-        memberId
-      );
-
-      db.exec('COMMIT');
-      res.json({ ok: true });
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
+    const { full_name, email, phone, age, gender, address, joining_date, trainer_id, membership_status } = req.body ?? {};
+    const userCur = await getUserById(Number(existing.user_id));
+    if (!userCur) {
+      res.status(404).json({ error: 'Member user record not found.' });
+      return;
     }
+
+    if (full_name || email || phone !== undefined) {
+      await updateRow(COLLECTIONS.users, existing.user_id, {
+        full_name: full_name ? String(full_name).trim() : userCur.full_name,
+        email: email ? String(email).trim().toLowerCase() : userCur.email,
+        phone: phone !== undefined ? String(phone).trim() : userCur.phone,
+      });
+    }
+
+    const validStatus = ['Active', 'Expired', 'Pending'].includes(membership_status) ? membership_status : existing.membership_status;
+    await updateRow(COLLECTIONS.members, memberId, {
+      age: age ? Math.max(14, Math.min(100, Number(age))) : existing.age,
+      gender: ['Male', 'Female', 'Other'].includes(gender) ? gender : existing.gender,
+      address: address !== undefined ? String(address).trim() : existing.address,
+      joining_date: joining_date || existing.joining_date,
+      trainer_id: trainer_id === '' || trainer_id === null ? null : trainer_id ? Number(trainer_id) : existing.trainer_id,
+      membership_status: validStatus,
+    });
+
+    res.json({ ok: true });
   } catch (err) {
     console.error('Update member error:', err);
     res.status(500).json({ error: 'Failed to update member.' });
   }
 });
 
-app.delete('/api/members/:id', requireAuth, requireRole('admin'), (req, res) => {
+app.delete('/api/members/:id', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const memberId = Number(req.params.id);
-    const existing = db.prepare(`SELECT user_id FROM members WHERE id = ?`).get(memberId) as
-      | { user_id: number }
-      | undefined;
+    const existing = await getMemberById(memberId);
     if (!existing) {
       res.status(404).json({ error: 'Member not found.' });
       return;
     }
-    db.prepare(`DELETE FROM users WHERE id = ?`).run(existing.user_id);
+    // Delete the user; cascade-like cleanup for related rows.
+    const userId = Number(existing.user_id);
+    await deleteRow(COLLECTIONS.users, userId);
+    // clean related collections
+    const [members, sessions, tokens, payments, workouts, diets, attendance, progress, notifications] = await Promise.all([
+      loadRows(COLLECTIONS.members), loadRows(COLLECTIONS.sessions), loadRows(COLLECTIONS.passwordResetTokens),
+      loadRows(COLLECTIONS.payments), loadRows(COLLECTIONS.workouts), loadRows(COLLECTIONS.diets),
+      loadRows(COLLECTIONS.attendance), loadRows(COLLECTIONS.progress), loadRows(COLLECTIONS.notifications),
+    ]);
+    const memberIds = members.filter((m) => Number(m.user_id) === userId).map((m) => Number(m.id));
+    await Promise.all([
+      deleteRows(COLLECTIONS.members, members.filter((m) => Number(m.user_id) === userId).map((m) => m.id)),
+      deleteRows(COLLECTIONS.sessions, sessions.filter((s) => Number(s.user_id) === userId).map((s) => s.id)),
+      deleteRows(COLLECTIONS.passwordResetTokens, tokens.filter((t) => Number(t.user_id) === userId).map((t) => t.id)),
+      deleteRows(COLLECTIONS.notifications, notifications.filter((n) => Number(n.user_id) === userId).map((n) => n.id)),
+      deleteRows(COLLECTIONS.payments, payments.filter((p) => memberIds.includes(Number(p.member_id))).map((p) => p.id)),
+      deleteRows(COLLECTIONS.workouts, workouts.filter((w) => memberIds.includes(Number(w.member_id))).map((w) => w.id)),
+      deleteRows(COLLECTIONS.diets, diets.filter((d) => memberIds.includes(Number(d.member_id))).map((d) => d.id)),
+      deleteRows(COLLECTIONS.attendance, attendance.filter((a) => memberIds.includes(Number(a.member_id))).map((a) => a.id)),
+      deleteRows(COLLECTIONS.progress, progress.filter((p) => memberIds.includes(Number(p.member_id))).map((p) => p.id)),
+    ]);
     res.json({ ok: true });
   } catch (err) {
     console.error('Delete member error:', err);
@@ -931,39 +895,31 @@ app.delete('/api/members/:id', requireAuth, requireRole('admin'), (req, res) => 
   }
 });
 
-app.post('/api/members/:id/assign-trainer', requireAuth, requireRole('admin'), (req, res) => {
+app.post('/api/members/:id/assign-trainer', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const memberId = Number(req.params.id);
     const { trainer_id } = req.body ?? {};
-    const member = db.prepare(`SELECT user_id FROM members WHERE id = ?`).get(memberId) as
-      | { user_id: number }
-      | undefined;
+    const member = await getMemberById(memberId);
     if (!member) {
       res.status(404).json({ error: 'Member not found.' });
       return;
     }
 
     if (!trainer_id) {
-      db.prepare(`UPDATE members SET trainer_id = NULL WHERE id = ?`).run(memberId);
+      await updateRow(COLLECTIONS.members, memberId, { trainer_id: null });
       res.json({ ok: true });
       return;
     }
 
-    const trainer = db
-      .prepare(`SELECT t.id, u.full_name FROM trainers t JOIN users u ON u.id = t.user_id WHERE t.id = ?`)
-      .get(Number(trainer_id)) as { id: number; full_name: string } | undefined;
+    const trainer = await getTrainerById(Number(trainer_id));
     if (!trainer) {
       res.status(404).json({ error: 'Trainer not found.' });
       return;
     }
+    const trainerUser = await getUserById(Number(trainer.user_id));
 
-    db.prepare(`UPDATE members SET trainer_id = ? WHERE id = ?`).run(trainer.id, memberId);
-    createNotification(
-      member.user_id,
-      'Trainer Assigned',
-      `${trainer.full_name} has been assigned as your personal trainer.`,
-      'general'
-    );
+    await updateRow(COLLECTIONS.members, memberId, { trainer_id: Number(trainer.id) });
+    await createNotification(Number(member.user_id), 'Trainer Assigned', `${trainerUser?.full_name || 'A trainer'} has been assigned as your personal trainer.`, 'general');
     res.json({ ok: true });
   } catch (err) {
     console.error('Assign trainer error:', err);
@@ -971,38 +927,21 @@ app.post('/api/members/:id/assign-trainer', requireAuth, requireRole('admin'), (
   }
 });
 
-app.post('/api/members/:id/assign-plan', requireAuth, requireRole('admin'), (req, res) => {
+app.post('/api/members/:id/assign-plan', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const memberId = Number(req.params.id);
     const { plan_id, start_date } = req.body ?? {};
-    const member = db.prepare(`SELECT user_id FROM members WHERE id = ?`).get(memberId) as
-      | { user_id: number }
-      | undefined;
-    const plan = db
-      .prepare(`SELECT id, name, duration_days, price FROM membership_plans WHERE id = ?`)
-      .get(Number(plan_id)) as { id: number; name: string; duration_days: number; price: number } | undefined;
-
+    const member = await getMemberById(memberId);
+    const plan = await getPlanById(Number(plan_id));
     if (!member || !plan) {
       res.status(404).json({ error: 'Member or membership plan not found.' });
       return;
     }
 
     const start = start_date || todayISO();
-    const end = addDaysISO(start, plan.duration_days);
-
-    db.prepare(
-      `UPDATE members
-       SET plan_id = ?, membership_start_date = ?, membership_end_date = ?, membership_status = 'Active'
-       WHERE id = ?`
-    ).run(plan.id, start, end, memberId);
-
-    createNotification(
-      member.user_id,
-      'Membership Plan Assigned',
-      `Your ${plan.name} plan is active from ${start} to ${end}.`,
-      'membership'
-    );
-
+    const end = addDaysISO(start, Number(plan.duration_days));
+    await updateRow(COLLECTIONS.members, memberId, { plan_id: Number(plan.id), membership_start_date: start, membership_end_date: end, membership_status: 'Active' });
+    await createNotification(Number(member.user_id), 'Membership Plan Assigned', `Your ${plan.name} plan is active from ${start} to ${end}.`, 'membership');
     res.json({ start_date: start, end_date: end, status: 'Active' });
   } catch (err) {
     console.error('Assign plan error:', err);
@@ -1010,47 +949,29 @@ app.post('/api/members/:id/assign-plan', requireAuth, requireRole('admin'), (req
   }
 });
 
-app.post('/api/members/:id/renew', requireAuth, requireRole('admin'), (req, res) => {
+app.post('/api/members/:id/renew', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const memberId = Number(req.params.id);
     const { plan_id } = req.body ?? {};
-    const member = db.prepare(`SELECT * FROM members WHERE id = ?`).get(memberId) as Record<string, any> | undefined;
+    const member = await getMemberById(memberId);
     if (!member) {
       res.status(404).json({ error: 'Member not found.' });
       return;
     }
-
-    const chosenPlanId = plan_id ? Number(plan_id) : member.plan_id;
-    const plan = db
-      .prepare(`SELECT id, name, duration_days FROM membership_plans WHERE id = ?`)
-      .get(chosenPlanId) as { id: number; name: string; duration_days: number } | undefined;
-
+    const chosenPlanId = plan_id ? Number(plan_id) : Number(member.plan_id);
+    const plan = await getPlanById(chosenPlanId);
     if (!plan) {
       res.status(400).json({ error: 'Please select a valid membership plan to renew.' });
       return;
     }
 
     const today = todayISO();
-    const baseStart =
-      member.membership_status === 'Active' && member.membership_end_date && member.membership_end_date >= today
-        ? member.membership_end_date
-        : today;
-    const newStart = member.membership_status === 'Active' && member.membership_start_date ? member.membership_start_date : today;
-    const newEnd = addDaysISO(baseStart, plan.duration_days);
+    const baseStart = member.membership_status === 'Active' && member.membership_end_date && String(member.membership_end_date) >= today ? String(member.membership_end_date) : today;
+    const newStart = member.membership_status === 'Active' && member.membership_start_date ? String(member.membership_start_date) : today;
+    const newEnd = addDaysISO(baseStart, Number(plan.duration_days));
 
-    db.prepare(
-      `UPDATE members
-       SET plan_id = ?, membership_start_date = ?, membership_end_date = ?, membership_status = 'Active'
-       WHERE id = ?`
-    ).run(plan.id, newStart, newEnd, memberId);
-
-    createNotification(
-      member.user_id,
-      'Membership Renewed',
-      `Your ${plan.name} membership has been renewed and is valid through ${newEnd}.`,
-      'membership'
-    );
-
+    await updateRow(COLLECTIONS.members, memberId, { plan_id: Number(plan.id), membership_start_date: newStart, membership_end_date: newEnd, membership_status: 'Active' });
+    await createNotification(Number(member.user_id), 'Membership Renewed', `Your ${plan.name} membership has been renewed and is valid through ${newEnd}.`, 'membership');
     res.json({ start_date: newStart, end_date: newEnd, status: 'Active' });
   } catch (err) {
     console.error('Renew error:', err);
@@ -1060,25 +981,36 @@ app.post('/api/members/:id/renew', requireAuth, requireRole('admin'), (req, res)
 
 // -------------------- TRAINERS MANAGEMENT --------------------
 
-app.get('/api/trainers', requireAuth, (_req, res) => {
+app.get('/api/trainers', requireAuth, async (_req, res) => {
   try {
-    const rows = db
-      .prepare(
-        `SELECT t.*, u.full_name, u.email, u.username, u.phone, u.avatar_url,
-                (SELECT COUNT(*) FROM members m WHERE m.trainer_id = t.id) as assigned_count
-         FROM trainers t
-         JOIN users u ON u.id = t.user_id
-         ORDER BY t.id DESC`
-      )
-      .all();
-    res.json({ items: rows });
+    const [trainers, users, members] = await Promise.all([
+      loadRows(COLLECTIONS.trainers),
+      loadRows(COLLECTIONS.users),
+      loadRows(COLLECTIONS.members),
+    ]);
+    const userById = new Map(users.map((u) => [Number(u.id), u]));
+    const items = [...trainers]
+      .sort(byIdDesc)
+      .map((t) => {
+        const u = userById.get(Number(t.user_id));
+        return {
+          ...t,
+          full_name: u?.full_name,
+          email: u?.email,
+          username: u?.username,
+          phone: u?.phone,
+          avatar_url: u?.avatar_url,
+          assigned_count: members.filter((m) => Number(m.trainer_id) === Number(t.id)).length,
+        };
+      });
+    res.json({ items });
   } catch (err) {
     console.error('List trainers error:', err);
     res.status(500).json({ error: 'Failed to load trainers.' });
   }
 });
 
-app.post('/api/trainers', requireAuth, requireRole('admin'), (req, res) => {
+app.post('/api/trainers', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const { full_name, email, phone, password, specialization, experience_years, salary, bio } = req.body ?? {};
     if (!full_name || !email || !specialization) {
@@ -1087,7 +1019,8 @@ app.post('/api/trainers', requireAuth, requireRole('admin'), (req, res) => {
     }
 
     const cleanEmail = String(email).trim().toLowerCase();
-    if (db.prepare(`SELECT id FROM users WHERE lower(email) = ?`).get(cleanEmail)) {
+    const users = await loadRows(COLLECTIONS.users);
+    if (users.find((u) => String(u.email).toLowerCase() === cleanEmail)) {
       res.status(409).json({ error: 'Email is already registered.' });
       return;
     }
@@ -1095,93 +1028,90 @@ app.post('/api/trainers', requireAuth, requireRole('admin'), (req, res) => {
     const username = `${cleanEmail.split('@')[0].replace(/[^a-z0-9._-]/g, '')}${crypto.randomInt(10, 99)}`;
     const rawPass = password && String(password).length >= 6 ? String(password) : 'Trainer@123';
 
-    db.exec('BEGIN');
-    try {
-      const uRes = db
-        .prepare(
-          `INSERT INTO users (email, username, password_hash, role, full_name, phone) VALUES (?, ?, ?, 'trainer', ?, ?)`
-        )
-        .run(cleanEmail, username, hashPassword(rawPass), String(full_name).trim(), String(phone || '').trim());
-      const tRes = db
-        .prepare(
-          `INSERT INTO trainers (user_id, specialization, experience_years, salary, bio) VALUES (?, ?, ?, ?, ?)`
-        )
-        .run(
-          Number(uRes.lastInsertRowid),
-          String(specialization).trim(),
-          Math.max(0, Number(experience_years) || 1),
-          Math.max(0, Number(salary) || 0),
-          String(bio || '').trim()
-        );
-      db.exec('COMMIT');
-      res.status(201).json({ id: Number(tRes.lastInsertRowid) });
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    const userId = await insertRow(COLLECTIONS.users, {
+      email: cleanEmail,
+      username,
+      password_hash: hashPassword(rawPass),
+      role: 'trainer',
+      full_name: String(full_name).trim(),
+      phone: String(phone || '').trim(),
+      avatar_url: '',
+      is_active: 1,
+      created_at: sqlNow(),
+    });
+    const trainerId = await insertRow(COLLECTIONS.trainers, {
+      user_id: userId,
+      specialization: String(specialization).trim(),
+      experience_years: Math.max(0, Number(experience_years) || 1),
+      salary: Math.max(0, Number(salary) || 0),
+      bio: String(bio || '').trim(),
+      created_at: sqlNow(),
+    });
+    res.status(201).json({ id: trainerId });
   } catch (err) {
     console.error('Create trainer error:', err);
     res.status(500).json({ error: 'Failed to add trainer.' });
   }
 });
 
-app.patch('/api/trainers/:id', requireAuth, requireRole('admin'), (req, res) => {
+app.patch('/api/trainers/:id', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const trainerId = Number(req.params.id);
-    const existing = db.prepare(`SELECT * FROM trainers WHERE id = ?`).get(trainerId) as
-      | Record<string, any>
-      | undefined;
+    const existing = await getTrainerById(trainerId);
     if (!existing) {
       res.status(404).json({ error: 'Trainer not found.' });
       return;
     }
 
     const { full_name, email, phone, specialization, experience_years, salary, bio } = req.body ?? {};
-    const uCur = db.prepare(`SELECT full_name, email, phone FROM users WHERE id = ?`).get(existing.user_id) as {
-      full_name: string;
-      email: string;
-      phone: string;
-    };
-
-    db.exec('BEGIN');
-    try {
-      db.prepare(`UPDATE users SET full_name = ?, email = ?, phone = ? WHERE id = ?`).run(
-        full_name ? String(full_name).trim() : uCur.full_name,
-        email ? String(email).trim().toLowerCase() : uCur.email,
-        phone !== undefined ? String(phone).trim() : uCur.phone,
-        existing.user_id
-      );
-
-      db.prepare(`UPDATE trainers SET specialization = ?, experience_years = ?, salary = ?, bio = ? WHERE id = ?`).run(
-        specialization ? String(specialization).trim() : existing.specialization,
-        experience_years !== undefined ? Math.max(0, Number(experience_years)) : existing.experience_years,
-        salary !== undefined ? Math.max(0, Number(salary)) : existing.salary,
-        bio !== undefined ? String(bio).trim() : existing.bio,
-        trainerId
-      );
-      db.exec('COMMIT');
-      res.json({ ok: true });
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
+    const uCur = await getUserById(Number(existing.user_id));
+    if (!uCur) {
+      res.status(404).json({ error: 'Trainer user record not found.' });
+      return;
     }
+
+    await updateRow(COLLECTIONS.users, existing.user_id, {
+      full_name: full_name ? String(full_name).trim() : uCur.full_name,
+      email: email ? String(email).trim().toLowerCase() : uCur.email,
+      phone: phone !== undefined ? String(phone).trim() : uCur.phone,
+    });
+    await updateRow(COLLECTIONS.trainers, trainerId, {
+      specialization: specialization ? String(specialization).trim() : existing.specialization,
+      experience_years: experience_years !== undefined ? Math.max(0, Number(experience_years)) : existing.experience_years,
+      salary: salary !== undefined ? Math.max(0, Number(salary)) : existing.salary,
+      bio: bio !== undefined ? String(bio).trim() : existing.bio,
+    });
+    res.json({ ok: true });
   } catch (err) {
     console.error('Update trainer error:', err);
     res.status(500).json({ error: 'Failed to update trainer.' });
   }
 });
 
-app.delete('/api/trainers/:id', requireAuth, requireRole('admin'), (req, res) => {
+app.delete('/api/trainers/:id', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const trainerId = Number(req.params.id);
-    const existing = db.prepare(`SELECT user_id FROM trainers WHERE id = ?`).get(trainerId) as
-      | { user_id: number }
-      | undefined;
+    const existing = await getTrainerById(trainerId);
     if (!existing) {
       res.status(404).json({ error: 'Trainer not found.' });
       return;
     }
-    db.prepare(`DELETE FROM users WHERE id = ?`).run(existing.user_id);
+    const userId = Number(existing.user_id);
+    const [members, workouts, diets, sessions, tokens, notifications, trainers] = await Promise.all([
+      loadRows(COLLECTIONS.members), loadRows(COLLECTIONS.workouts), loadRows(COLLECTIONS.diets),
+      loadRows(COLLECTIONS.sessions), loadRows(COLLECTIONS.passwordResetTokens),
+      loadRows(COLLECTIONS.notifications), loadRows(COLLECTIONS.trainers),
+    ]);
+    await deleteRow(COLLECTIONS.users, userId);
+    await Promise.all([
+      deleteRows(COLLECTIONS.trainers, trainers.filter((t) => Number(t.user_id) === userId).map((t) => t.id)),
+      deleteRows(COLLECTIONS.workouts, workouts.filter((w) => Number(w.trainer_id) === trainerId).map((w) => w.id)),
+      deleteRows(COLLECTIONS.diets, diets.filter((d) => Number(d.trainer_id) === trainerId).map((d) => d.id)),
+      deleteRows(COLLECTIONS.sessions, sessions.filter((s) => Number(s.user_id) === userId).map((s) => s.id)),
+      deleteRows(COLLECTIONS.passwordResetTokens, tokens.filter((t) => Number(t.user_id) === userId).map((t) => t.id)),
+      deleteRows(COLLECTIONS.notifications, notifications.filter((n) => Number(n.user_id) === userId).map((n) => n.id)),
+      patchWhere(COLLECTIONS.members, (m) => Number(m.trainer_id) === trainerId, { trainer_id: null }),
+    ]);
     res.json({ ok: true });
   } catch (err) {
     console.error('Delete trainer error:', err);
@@ -1191,62 +1121,64 @@ app.delete('/api/trainers/:id', requireAuth, requireRole('admin'), (req, res) =>
 
 // -------------------- MEMBERSHIP PLANS --------------------
 
-app.get('/api/plans', requireAuth, (_req, res) => {
+app.get('/api/plans', requireAuth, async (_req, res) => {
   try {
-    const rows = db
-      .prepare(
-        `SELECT p.*, (SELECT COUNT(*) FROM members m WHERE m.plan_id = p.id AND m.membership_status = 'Active') as active_subscribers
-         FROM membership_plans p
-         ORDER BY p.duration_days ASC`
-      )
-      .all();
-    res.json({ items: rows });
+    const [plans, members] = await Promise.all([loadRows(COLLECTIONS.plans), loadRows(COLLECTIONS.members)]);
+    const items = plans
+      .sort((a, b) => Number(a.duration_days) - Number(b.duration_days))
+      .map((p) => ({
+        ...p,
+        active_subscribers: members.filter((m) => Number(m.plan_id) === Number(p.id) && m.membership_status === 'Active').length,
+      }));
+    res.json({ items });
   } catch (err) {
     console.error('List plans error:', err);
     res.status(500).json({ error: 'Failed to load membership plans.' });
   }
 });
 
-app.post('/api/plans', requireAuth, requireRole('admin'), (req, res) => {
+app.post('/api/plans', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const { name, duration_days, price, benefits } = req.body ?? {};
     if (!name || !duration_days || price === undefined) {
       res.status(400).json({ error: 'Plan name, duration days, and price are required.' });
       return;
     }
-    const r = db
-      .prepare(`INSERT INTO membership_plans (name, duration_days, price, benefits) VALUES (?, ?, ?, ?)`)
-      .run(
-        String(name).trim(),
-        Math.max(1, Number(duration_days)),
-        Math.max(0, Number(price)),
-        String(benefits || '').trim()
-      );
-    res.status(201).json({ id: Number(r.lastInsertRowid) });
+    const existing = (await loadRows(COLLECTIONS.plans)).find((p) => String(p.name).toLowerCase() === String(name).trim().toLowerCase());
+    if (existing) {
+      res.status(409).json({ error: 'A plan with this name already exists.' });
+      return;
+    }
+    const id = await insertRow(COLLECTIONS.plans, {
+      name: String(name).trim(),
+      duration_days: Math.max(1, Number(duration_days)),
+      price: Math.max(0, Number(price)),
+      benefits: String(benefits || '').trim(),
+      is_active: 1,
+      created_at: sqlNow(),
+    });
+    res.status(201).json({ id });
   } catch (err) {
     console.error('Create plan error:', err);
     res.status(500).json({ error: 'Failed to create membership plan (name must be unique).' });
   }
 });
 
-app.patch('/api/plans/:id', requireAuth, requireRole('admin'), (req, res) => {
+app.patch('/api/plans/:id', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const planId = Number(req.params.id);
-    const existing = db.prepare(`SELECT * FROM membership_plans WHERE id = ?`).get(planId) as
-      | Record<string, any>
-      | undefined;
+    const existing = await getPlanById(planId);
     if (!existing) {
       res.status(404).json({ error: 'Membership plan not found.' });
       return;
     }
     const { name, duration_days, price, benefits } = req.body ?? {};
-    db.prepare(`UPDATE membership_plans SET name = ?, duration_days = ?, price = ?, benefits = ? WHERE id = ?`).run(
-      name ? String(name).trim() : existing.name,
-      duration_days ? Math.max(1, Number(duration_days)) : existing.duration_days,
-      price !== undefined ? Math.max(0, Number(price)) : existing.price,
-      benefits !== undefined ? String(benefits).trim() : existing.benefits,
-      planId
-    );
+    await updateRow(COLLECTIONS.plans, planId, {
+      name: name ? String(name).trim() : existing.name,
+      duration_days: duration_days ? Math.max(1, Number(duration_days)) : existing.duration_days,
+      price: price !== undefined ? Math.max(0, Number(price)) : existing.price,
+      benefits: benefits !== undefined ? String(benefits).trim() : existing.benefits,
+    });
     res.json({ ok: true });
   } catch (err) {
     console.error('Update plan error:', err);
@@ -1254,10 +1186,14 @@ app.patch('/api/plans/:id', requireAuth, requireRole('admin'), (req, res) => {
   }
 });
 
-app.delete('/api/plans/:id', requireAuth, requireRole('admin'), (req, res) => {
+app.delete('/api/plans/:id', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const planId = Number(req.params.id);
-    db.prepare(`DELETE FROM membership_plans WHERE id = ?`).run(planId);
+    await deleteRow(COLLECTIONS.plans, planId);
+    await Promise.all([
+      patchWhere(COLLECTIONS.members, (m) => Number(m.plan_id) === planId, { plan_id: null }),
+      patchWhere(COLLECTIONS.payments, (p) => Number(p.plan_id) === planId, { plan_id: null }),
+    ]);
     res.json({ ok: true });
   } catch (err) {
     console.error('Delete plan error:', err);
@@ -1267,7 +1203,7 @@ app.delete('/api/plans/:id', requireAuth, requireRole('admin'), (req, res) => {
 
 // -------------------- PAYMENTS & RECEIPTS --------------------
 
-app.get('/api/payments', requireAuth, requireRole('admin', 'member'), (req: AuthRequest, res) => {
+app.get('/api/payments', requireAuth, requireRole('admin', 'member'), async (req: AuthRequest, res) => {
   try {
     const q = String(req.query.q || '').trim().toLowerCase();
     const status = String(req.query.status || '').trim();
@@ -1275,87 +1211,53 @@ app.get('/api/payments', requireAuth, requireRole('admin', 'member'), (req: Auth
     const page = parsePositiveInt(req.query.page, 1);
     const pageSize = Math.min(50, parsePositiveInt(req.query.pageSize, 12));
 
-    const whereClauses: string[] = [];
-    const params: (string | number)[] = [];
+    const [payments, members, users, plans] = await Promise.all([
+      loadRows(COLLECTIONS.payments),
+      loadRows(COLLECTIONS.members),
+      loadRows(COLLECTIONS.users),
+      loadRows(COLLECTIONS.plans),
+    ]);
+    const memberById = new Map(members.map((m) => [Number(m.id), m]));
+    const userById = new Map(users.map((u) => [Number(u.id), u]));
+    const planById = new Map(plans.map((p) => [Number(p.id), p]));
 
-    if (req.user!.role === 'member') {
-      whereClauses.push('py.member_id = ?');
-      params.push(req.user!.member_id ?? -1);
-    }
-
-    if (status && ['Pending', 'Completed'].includes(status)) {
-      whereClauses.push('py.status = ?');
-      params.push(status);
-    }
-    if (method && ['Cash', 'UPI', 'Card'].includes(method)) {
-      whereClauses.push('py.payment_method = ?');
-      params.push(method);
-    }
-    if (q) {
-      whereClauses.push('(lower(u.full_name) LIKE ? OR lower(py.transaction_id) LIKE ? OR lower(py.receipt_number) LIKE ?)');
-      const like = `%${q}%`;
-      params.push(like, like, like);
-    }
-
-    const whereSQL = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
-    const totalRow = db
-      .prepare(
-        `SELECT COUNT(*) as total
-         FROM payments py
-         JOIN members m ON m.id = py.member_id
-         JOIN users u ON u.id = m.user_id
-         ${whereSQL}`
-      )
-      .get(...params) as { total: number };
-
-    const items = db
-      .prepare(
-        `SELECT py.*, u.full_name as member_name, u.email as member_email, m.member_code,
-                p.name as plan_name, cu.full_name as confirmed_by_name
-         FROM payments py
-         JOIN members m ON m.id = py.member_id
-         JOIN users u ON u.id = m.user_id
-         LEFT JOIN membership_plans p ON p.id = py.plan_id
-         LEFT JOIN users cu ON cu.id = py.confirmed_by
-         ${whereSQL}
-         ORDER BY py.payment_date DESC, py.id DESC
-         LIMIT ? OFFSET ?`
-      )
-      .all(...params, pageSize, (page - 1) * pageSize);
-
-    const scopeClauses: string[] = [];
-    const scopeParams: (string | number)[] = [];
-    if (req.user!.role === 'member') {
-      scopeClauses.push('py.member_id = ?');
-      scopeParams.push(req.user!.member_id ?? -1);
-    }
-    const scopeSQL = scopeClauses.length ? `WHERE ${scopeClauses.join(' AND ')}` : '';
-
-    const summary = db
-      .prepare(
-        `SELECT
-           COALESCE(SUM(CASE WHEN py.status = 'Completed' THEN py.amount ELSE 0 END), 0) as total_completed,
-           COALESCE(SUM(CASE WHEN py.status = 'Pending' THEN py.amount ELSE 0 END), 0) as total_pending
-         FROM payments py
-         ${scopeSQL}`
-      )
-      .get(...scopeParams);
-
-    res.json({
-      items,
-      total: totalRow.total,
-      page,
-      pageSize,
-      totalPages: Math.max(1, Math.ceil(totalRow.total / pageSize)),
-      summary,
+    const scopedForMember = payments.filter((p) => req.user!.role !== 'member' || Number(p.member_id) === Number(req.user!.member_id ?? -1));
+    let items: DbRow[] = scopedForMember.map((p) => {
+      const m = memberById.get(Number(p.member_id));
+      const u = m ? userById.get(Number(m.user_id)) : null;
+      const plan = planById.get(Number(p.plan_id));
+      const confirmer = p.confirmed_by ? userById.get(Number(p.confirmed_by)) : null;
+      return {
+        ...p,
+        member_name: u?.full_name,
+        member_email: u?.email,
+        member_code: m?.member_code,
+        plan_name: plan?.name ?? null,
+        confirmed_by_name: confirmer?.full_name ?? null,
+      };
     });
+
+    if (status && ['Pending', 'Completed'].includes(status)) items = items.filter((p) => p.status === status);
+    if (method && ['Cash', 'UPI', 'Card'].includes(method)) items = items.filter((p) => p.payment_method === method);
+    if (q) items = items.filter((p) => includesText(p.member_name, q) || includesText(p.transaction_id, q) || includesText(p.receipt_number, q));
+
+    items = items.sort((a, b) => String(b.payment_date).localeCompare(String(a.payment_date)) || Number(b.id) - Number(a.id));
+    const total = items.length;
+    const paged = items.slice((page - 1) * pageSize, (page - 1) * pageSize + pageSize);
+
+    const summary = {
+      total_completed: scopedForMember.filter((p) => p.status === 'Completed').reduce((s, p) => s + Number(p.amount || 0), 0),
+      total_pending: scopedForMember.filter((p) => p.status === 'Pending').reduce((s, p) => s + Number(p.amount || 0), 0),
+    };
+
+    res.json({ items: paged, total, page, pageSize, totalPages: Math.max(1, Math.ceil(total / pageSize)), summary });
   } catch (err) {
     console.error('List payments error:', err);
     res.status(500).json({ error: 'Failed to load payments.' });
   }
 });
 
-app.post('/api/payments', requireAuth, requireRole('admin'), (req, res) => {
+app.post('/api/payments', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const { member_id, plan_id, amount, payment_date, payment_method, transaction_id, notes } = req.body ?? {};
     if (!member_id || amount === undefined || !payment_method || !transaction_id) {
@@ -1367,9 +1269,7 @@ app.post('/api/payments', requireAuth, requireRole('admin'), (req, res) => {
       return;
     }
 
-    const member = db.prepare(`SELECT id, user_id FROM members WHERE id = ?`).get(Number(member_id)) as
-      | { id: number; user_id: number }
-      | undefined;
+    const member = await getMemberById(Number(member_id));
     if (!member) {
       res.status(404).json({ error: 'Member not found.' });
       return;
@@ -1378,42 +1278,38 @@ app.post('/api/payments', requireAuth, requireRole('admin'), (req, res) => {
     const receiptNumber = generateReceiptNumber();
     const cleanAmount = Math.max(0.01, Number(amount));
     const payDate = payment_date || todayISO();
+    const id = await insertRow(COLLECTIONS.payments, {
+      member_id: Number(member.id),
+      plan_id: plan_id ? Number(plan_id) : null,
+      amount: cleanAmount,
+      payment_date: payDate,
+      payment_method,
+      transaction_id: String(transaction_id).trim(),
+      status: 'Pending',
+      confirmed_by: null,
+      confirmed_at: null,
+      receipt_number: receiptNumber,
+      notes: String(notes || '').trim(),
+      created_at: sqlNow(),
+    });
 
-    // Payments always start as Pending until explicitly confirmed by Admin
-    const r = db
-      .prepare(
-        `INSERT INTO payments (member_id, plan_id, amount, payment_date, payment_method, transaction_id, status, receipt_number, notes)
-         VALUES (?, ?, ?, ?, ?, ?, 'Pending', ?, ?)`
-      )
-      .run(
-        member.id,
-        plan_id ? Number(plan_id) : null,
-        cleanAmount,
-        payDate,
-        payment_method,
-        String(transaction_id).trim(),
-        receiptNumber,
-        String(notes || '').trim()
-      );
-
-    createNotification(
-      member.user_id,
+    await createNotification(
+      Number(member.user_id),
       'Payment Recorded (Pending Confirmation)',
       `Payment of $${cleanAmount.toFixed(2)} via ${payment_method} (${String(transaction_id).trim()}) is recorded and awaiting confirmation.`,
       'payment'
     );
-
-    res.status(201).json({ id: Number(r.lastInsertRowid), receipt_number: receiptNumber, status: 'Pending' });
+    res.status(201).json({ id, receipt_number: receiptNumber, status: 'Pending' });
   } catch (err) {
     console.error('Record payment error:', err);
     res.status(500).json({ error: 'Failed to record payment.' });
   }
 });
 
-app.patch('/api/payments/:id/confirm', requireAuth, requireRole('admin'), (req: AuthRequest, res) => {
+app.patch('/api/payments/:id/confirm', requireAuth, requireRole('admin'), async (req: AuthRequest, res) => {
   try {
     const paymentId = Number(req.params.id);
-    const payment = db.prepare(`SELECT * FROM payments WHERE id = ?`).get(paymentId) as Record<string, any> | undefined;
+    const payment = await getRow<DbRow>(COLLECTIONS.payments, paymentId);
     if (!payment) {
       res.status(404).json({ error: 'Payment record not found.' });
       return;
@@ -1423,84 +1319,68 @@ app.patch('/api/payments/:id/confirm', requireAuth, requireRole('admin'), (req: 
       return;
     }
 
-    const member = db.prepare(`SELECT * FROM members WHERE id = ?`).get(payment.member_id) as Record<string, any>;
-
-    db.exec('BEGIN');
-    try {
-      db.prepare(
-        `UPDATE payments SET status = 'Completed', confirmed_by = ?, confirmed_at = ? WHERE id = ?`
-      ).run(req.user!.id, new Date().toISOString(), paymentId);
-
-      // If linked to a plan, activate or extend membership
-      if (payment.plan_id) {
-        const plan = db
-          .prepare(`SELECT id, name, duration_days FROM membership_plans WHERE id = ?`)
-          .get(payment.plan_id) as { id: number; name: string; duration_days: number } | undefined;
-        if (plan) {
-          const today = todayISO();
-          const baseDate =
-            member.membership_status === 'Active' && member.membership_end_date && member.membership_end_date >= today
-              ? member.membership_end_date
-              : today;
-          const startDate =
-            member.membership_status === 'Active' && member.membership_start_date ? member.membership_start_date : today;
-          const endDate = addDaysISO(baseDate, plan.duration_days);
-
-          db.prepare(
-            `UPDATE members
-             SET plan_id = ?, membership_start_date = ?, membership_end_date = ?, membership_status = 'Active'
-             WHERE id = ?`
-          ).run(plan.id, startDate, endDate, member.id);
-        }
-      }
-
-      createNotification(
-        member.user_id,
-        'Payment Confirmed',
-        `Your payment of $${Number(payment.amount).toFixed(2)} (Receipt ${payment.receipt_number}) has been confirmed.`,
-        'payment'
-      );
-
-      db.exec('COMMIT');
-      res.json({ ok: true, status: 'Completed' });
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
+    const member = await getMemberById(Number(payment.member_id));
+    if (!member) {
+      res.status(404).json({ error: 'Member not found.' });
+      return;
     }
+
+    await updateRow(COLLECTIONS.payments, paymentId, { status: 'Completed', confirmed_by: req.user!.id, confirmed_at: new Date().toISOString() });
+
+    if (payment.plan_id) {
+      const plan = await getPlanById(Number(payment.plan_id));
+      if (plan) {
+        const today = todayISO();
+        const baseDate = member.membership_status === 'Active' && member.membership_end_date && String(member.membership_end_date) >= today ? String(member.membership_end_date) : today;
+        const startDate = member.membership_status === 'Active' && member.membership_start_date ? String(member.membership_start_date) : today;
+        const endDate = addDaysISO(baseDate, Number(plan.duration_days));
+        await updateRow(COLLECTIONS.members, Number(member.id), { plan_id: Number(plan.id), membership_start_date: startDate, membership_end_date: endDate, membership_status: 'Active' });
+      }
+    }
+
+    await createNotification(
+      Number(member.user_id),
+      'Payment Confirmed',
+      `Your payment of $${Number(payment.amount).toFixed(2)} (Receipt ${payment.receipt_number}) has been confirmed.`,
+      'payment'
+    );
+    res.json({ ok: true, status: 'Completed' });
   } catch (err) {
     console.error('Confirm payment error:', err);
     res.status(500).json({ error: 'Failed to confirm payment.' });
   }
 });
 
-app.get('/api/payments/:id/receipt', requireAuth, requireRole('admin', 'member'), (req: AuthRequest, res) => {
+app.get('/api/payments/:id/receipt', requireAuth, requireRole('admin', 'member'), async (req: AuthRequest, res) => {
   try {
     const paymentId = Number(req.params.id);
-    const receipt = db
-      .prepare(
-        `SELECT py.*, u.full_name as member_name, u.email as member_email, u.phone as member_phone,
-                m.member_code, m.address as member_address,
-                p.name as plan_name, p.duration_days as plan_duration,
-                cu.full_name as confirmed_by_name
-         FROM payments py
-         JOIN members m ON m.id = py.member_id
-         JOIN users u ON u.id = m.user_id
-         LEFT JOIN membership_plans p ON p.id = py.plan_id
-         LEFT JOIN users cu ON cu.id = py.confirmed_by
-         WHERE py.id = ?`
-      )
-      .get(paymentId) as Record<string, any> | undefined;
-
-    if (!receipt) {
+    const [payment, members, users, plans] = await Promise.all([
+      getRow<DbRow>(COLLECTIONS.payments, paymentId),
+      loadRows(COLLECTIONS.members),
+      loadRows(COLLECTIONS.users),
+      loadRows(COLLECTIONS.plans),
+    ]);
+    if (!payment) {
       res.status(404).json({ error: 'Receipt not found.' });
       return;
     }
+    const member = members.find((m) => Number(m.id) === Number(payment.member_id));
+    const user = member ? users.find((u) => Number(u.id) === Number(member.user_id)) : null;
+    const plan = plans.find((p) => Number(p.id) === Number(payment.plan_id));
+    const confirmer = payment.confirmed_by ? users.find((u) => Number(u.id) === Number(payment.confirmed_by)) : null;
 
-    if (req.user!.role === 'member' && receipt.member_id !== req.user!.member_id) {
+    const receipt: DbRow = {
+      ...payment,
+      member_name: user?.full_name, member_email: user?.email, member_phone: user?.phone,
+      member_code: member?.member_code, member_address: member?.address,
+      plan_name: plan?.name ?? null, plan_duration: plan?.duration_days ?? null,
+      confirmed_by_name: confirmer?.full_name ?? null,
+    };
+
+    if (req.user!.role === 'member' && Number(receipt.member_id) !== Number(req.user!.member_id)) {
       res.status(403).json({ error: 'Access denied to this receipt.' });
       return;
     }
-
     res.json({ receipt });
   } catch (err) {
     console.error('Receipt error:', err);
@@ -1510,65 +1390,68 @@ app.get('/api/payments/:id/receipt', requireAuth, requireRole('admin', 'member')
 
 // -------------------- WORKOUT PLANS --------------------
 
-app.get('/api/workouts', requireAuth, (req: AuthRequest, res) => {
+async function getWorkoutViewContext() {
+  const [workouts, members, users, trainers] = await Promise.all([
+    loadRows(COLLECTIONS.workouts),
+    loadRows(COLLECTIONS.members),
+    loadRows(COLLECTIONS.users),
+    loadRows(COLLECTIONS.trainers),
+  ]);
+  const memberById = new Map(members.map((m) => [Number(m.id), m]));
+  const userById = new Map(users.map((u) => [Number(u.id), u]));
+  const trainerById = new Map(trainers.map((t) => [Number(t.id), t]));
+
+  const view = (w: DbRow): DbRow => {
+    const m = memberById.get(Number(w.member_id));
+    const mu = m ? userById.get(Number(m.user_id)) : null;
+    const t = trainerById.get(Number(w.trainer_id));
+    const tu = t ? userById.get(Number(t.user_id)) : null;
+    return { ...w, member_name: mu?.full_name, member_code: m?.member_code, trainer_name: tu?.full_name };
+  };
+
+  return { workouts, members, users, trainers, memberById, userById, trainerById, view };
+}
+
+app.get('/api/workouts', requireAuth, async (req: AuthRequest, res) => {
   try {
     const memberFilter = req.query.memberId ? Number(req.query.memberId) : null;
-    const whereClauses: string[] = [];
-    const params: (string | number)[] = [];
+    const ctx = await getWorkoutViewContext();
+    let rows = ctx.workouts;
 
     if (req.user!.role === 'member') {
-      whereClauses.push('w.member_id = ?');
-      params.push(req.user!.member_id ?? -1);
+      rows = rows.filter((w) => Number(w.member_id) === Number(req.user!.member_id ?? -1));
     } else if (req.user!.role === 'trainer') {
-      whereClauses.push('m.trainer_id = ?');
-      params.push(req.user!.trainer_id ?? -1);
-      if (memberFilter) {
-        whereClauses.push('w.member_id = ?');
-        params.push(memberFilter);
-      }
+      const assignedIds = ctx.members.filter((m) => Number(m.trainer_id) === Number(req.user!.trainer_id ?? -1)).map((m) => Number(m.id));
+      rows = rows.filter((w) => assignedIds.includes(Number(w.member_id)));
+      if (memberFilter) rows = rows.filter((w) => Number(w.member_id) === memberFilter);
     } else if (memberFilter) {
-      whereClauses.push('w.member_id = ?');
-      params.push(memberFilter);
+      rows = rows.filter((w) => Number(w.member_id) === memberFilter);
     }
 
-    const whereSQL = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
-    const rows = db
-      .prepare(
-        `SELECT w.*, mu.full_name as member_name, m.member_code, tu.full_name as trainer_name
-         FROM workout_plans w
-         JOIN members m ON m.id = w.member_id
-         JOIN users mu ON mu.id = m.user_id
-         JOIN trainers t ON t.id = w.trainer_id
-         JOIN users tu ON tu.id = t.user_id
-         ${whereSQL}
-         ORDER BY w.is_completed ASC, w.id DESC`
-      )
-      .all(...params);
-    res.json({ items: rows });
+    const items: DbRow[] = rows
+      .map(ctx.view)
+      .sort((a, b) => Number(a.is_completed || 0) - Number(b.is_completed || 0) || Number(b.id) - Number(a.id));
+    res.json({ items });
   } catch (err) {
     console.error('List workouts error:', err);
     res.status(500).json({ error: 'Failed to load workout plans.' });
   }
 });
 
-app.post('/api/workouts', requireAuth, requireRole('trainer', 'admin'), (req: AuthRequest, res) => {
+app.post('/api/workouts', requireAuth, requireRole('trainer', 'admin'), async (req: AuthRequest, res) => {
   try {
-    const { member_id, title, goal, exercise_name, sets, repetitions, duration_minutes, rest_seconds, schedule_day } =
-      req.body ?? {};
+    const { member_id, title, goal, exercise_name, sets, repetitions, duration_minutes, rest_seconds, schedule_day } = req.body ?? {};
     if (!member_id || !title || !exercise_name) {
       res.status(400).json({ error: 'Member, plan title, and exercise name are required.' });
       return;
     }
 
-    const member = db.prepare(`SELECT id, user_id, trainer_id FROM members WHERE id = ?`).get(Number(member_id)) as
-      | { id: number; user_id: number; trainer_id: number | null }
-      | undefined;
+    const member = await getMemberById(Number(member_id));
     if (!member) {
       res.status(404).json({ error: 'Member not found.' });
       return;
     }
-
-    if (req.user!.role === 'trainer' && member.trainer_id !== req.user!.trainer_id) {
+    if (req.user!.role === 'trainer' && Number(member.trainer_id) !== Number(req.user!.trainer_id)) {
       res.status(403).json({ error: 'You can only create workout plans for your assigned members.' });
       return;
     }
@@ -1579,83 +1462,63 @@ app.post('/api/workouts', requireAuth, requireRole('trainer', 'admin'), (req: Au
       return;
     }
 
-    const r = db
-      .prepare(
-        `INSERT INTO workout_plans (member_id, trainer_id, title, goal, exercise_name, sets, repetitions, duration_minutes, rest_seconds, schedule_day)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        member.id,
-        trainerId,
-        String(title).trim(),
-        String(goal || '').trim(),
-        String(exercise_name).trim(),
-        Math.max(1, Number(sets) || 3),
-        String(repetitions || '10-12').trim(),
-        Math.max(1, Number(duration_minutes) || 30),
-        Math.max(10, Number(rest_seconds) || 60),
-        String(schedule_day || 'Monday').trim()
-      );
+    const id = await insertRow(COLLECTIONS.workouts, {
+      member_id: Number(member.id),
+      trainer_id: Number(trainerId),
+      title: String(title).trim(),
+      goal: String(goal || '').trim(),
+      exercise_name: String(exercise_name).trim(),
+      sets: Math.max(1, Number(sets) || 3),
+      repetitions: String(repetitions || '10-12').trim(),
+      duration_minutes: Math.max(1, Number(duration_minutes) || 30),
+      rest_seconds: Math.max(10, Number(rest_seconds) || 60),
+      schedule_day: String(schedule_day || 'Monday').trim(),
+      is_completed: 0,
+      completed_at: null,
+      created_at: sqlNow(),
+      updated_at: sqlNow(),
+    });
 
-    createNotification(
-      member.user_id,
-      'Workout Plan Assigned',
-      `New exercise "${String(exercise_name).trim()}" added under "${String(title).trim()}".`,
-      'workout'
-    );
-
-    res.status(201).json({ id: Number(r.lastInsertRowid) });
+    await createNotification(Number(member.user_id), 'Workout Plan Assigned', `New exercise "${String(exercise_name).trim()}" added under "${String(title).trim()}".`, 'workout');
+    res.status(201).json({ id });
   } catch (err) {
     console.error('Create workout error:', err);
     res.status(500).json({ error: 'Failed to create workout plan.' });
   }
 });
 
-app.patch('/api/workouts/:id', requireAuth, requireRole('trainer', 'admin'), (req: AuthRequest, res) => {
+app.patch('/api/workouts/:id', requireAuth, requireRole('trainer', 'admin'), async (req: AuthRequest, res) => {
   try {
     const workoutId = Number(req.params.id);
-    const existing = db
-      .prepare(
-        `SELECT w.*, m.user_id as member_user_id, m.trainer_id as member_trainer_id
-         FROM workout_plans w JOIN members m ON m.id = w.member_id WHERE w.id = ?`
-      )
-      .get(workoutId) as Record<string, any> | undefined;
-
+    const existing = await getRow<DbRow>(COLLECTIONS.workouts, workoutId);
     if (!existing) {
       res.status(404).json({ error: 'Workout plan not found.' });
       return;
     }
-    if (req.user!.role === 'trainer' && existing.member_trainer_id !== req.user!.trainer_id) {
+    const member = await getMemberById(Number(existing.member_id));
+    if (!member) {
+      res.status(404).json({ error: 'Member not found.' });
+      return;
+    }
+    if (req.user!.role === 'trainer' && Number(member.trainer_id) !== Number(req.user!.trainer_id)) {
       res.status(403).json({ error: 'Not authorized to modify this workout plan.' });
       return;
     }
 
-    const { title, goal, exercise_name, sets, repetitions, duration_minutes, rest_seconds, schedule_day } =
-      req.body ?? {};
+    const { title, goal, exercise_name, sets, repetitions, duration_minutes, rest_seconds, schedule_day } = req.body ?? {};
+    await updateRow(COLLECTIONS.workouts, workoutId, {
+      title: title ? String(title).trim() : existing.title,
+      goal: goal !== undefined ? String(goal).trim() : existing.goal,
+      exercise_name: exercise_name ? String(exercise_name).trim() : existing.exercise_name,
+      sets: sets ? Math.max(1, Number(sets)) : existing.sets,
+      repetitions: repetitions ? String(repetitions).trim() : existing.repetitions,
+      duration_minutes: duration_minutes ? Math.max(1, Number(duration_minutes)) : existing.duration_minutes,
+      rest_seconds: rest_seconds ? Math.max(10, Number(rest_seconds)) : existing.rest_seconds,
+      schedule_day: schedule_day ? String(schedule_day).trim() : existing.schedule_day,
+      updated_at: sqlNow(),
+    });
 
-    db.prepare(
-      `UPDATE workout_plans
-       SET title = ?, goal = ?, exercise_name = ?, sets = ?, repetitions = ?, duration_minutes = ?, rest_seconds = ?, schedule_day = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(
-      title ? String(title).trim() : existing.title,
-      goal !== undefined ? String(goal).trim() : existing.goal,
-      exercise_name ? String(exercise_name).trim() : existing.exercise_name,
-      sets ? Math.max(1, Number(sets)) : existing.sets,
-      repetitions ? String(repetitions).trim() : existing.repetitions,
-      duration_minutes ? Math.max(1, Number(duration_minutes)) : existing.duration_minutes,
-      rest_seconds ? Math.max(10, Number(rest_seconds)) : existing.rest_seconds,
-      schedule_day ? String(schedule_day).trim() : existing.schedule_day,
-      workoutId
-    );
-
-    createNotification(
-      existing.member_user_id,
-      'Workout Plan Updated',
-      `Your workout plan "${title ? String(title).trim() : existing.title}" has been updated.`,
-      'workout'
-    );
-
+    await createNotification(Number(member.user_id), 'Workout Plan Updated', `Your workout plan "${title ? String(title).trim() : existing.title}" has been updated.`, 'workout');
     res.json({ ok: true });
   } catch (err) {
     console.error('Update workout error:', err);
@@ -1663,36 +1526,31 @@ app.patch('/api/workouts/:id', requireAuth, requireRole('trainer', 'admin'), (re
   }
 });
 
-app.patch('/api/workouts/:id/toggle-complete', requireAuth, (req: AuthRequest, res) => {
+app.patch('/api/workouts/:id/toggle-complete', requireAuth, async (req: AuthRequest, res) => {
   try {
     const workoutId = Number(req.params.id);
-    const existing = db
-      .prepare(
-        `SELECT w.*, m.trainer_id as member_trainer_id FROM workout_plans w JOIN members m ON m.id = w.member_id WHERE w.id = ?`
-      )
-      .get(workoutId) as Record<string, any> | undefined;
-
+    const existing = await getRow<DbRow>(COLLECTIONS.workouts, workoutId);
     if (!existing) {
       res.status(404).json({ error: 'Workout plan not found.' });
       return;
     }
-
-    if (req.user!.role === 'member' && existing.member_id !== req.user!.member_id) {
+    const member = await getMemberById(Number(existing.member_id));
+    if (!member) {
+      res.status(404).json({ error: 'Member not found.' });
+      return;
+    }
+    if (req.user!.role === 'member' && Number(existing.member_id) !== Number(req.user!.member_id)) {
       res.status(403).json({ error: 'Access denied.' });
       return;
     }
-    if (req.user!.role === 'trainer' && existing.member_trainer_id !== req.user!.trainer_id) {
+    if (req.user!.role === 'trainer' && Number(member.trainer_id) !== Number(req.user!.trainer_id)) {
       res.status(403).json({ error: 'Access denied.' });
       return;
     }
 
     const nextCompleted = existing.is_completed ? 0 : 1;
     const completedAt = nextCompleted ? new Date().toISOString() : null;
-    db.prepare(`UPDATE workout_plans SET is_completed = ?, completed_at = ? WHERE id = ?`).run(
-      nextCompleted,
-      completedAt,
-      workoutId
-    );
+    await updateRow(COLLECTIONS.workouts, workoutId, { is_completed: nextCompleted, completed_at: completedAt });
     res.json({ is_completed: nextCompleted, completed_at: completedAt });
   } catch (err) {
     console.error('Toggle workout error:', err);
@@ -1700,25 +1558,20 @@ app.patch('/api/workouts/:id/toggle-complete', requireAuth, (req: AuthRequest, r
   }
 });
 
-app.delete('/api/workouts/:id', requireAuth, requireRole('trainer', 'admin'), (req: AuthRequest, res) => {
+app.delete('/api/workouts/:id', requireAuth, requireRole('trainer', 'admin'), async (req: AuthRequest, res) => {
   try {
     const workoutId = Number(req.params.id);
-    const existing = db
-      .prepare(
-        `SELECT w.id, m.trainer_id as member_trainer_id FROM workout_plans w JOIN members m ON m.id = w.member_id WHERE w.id = ?`
-      )
-      .get(workoutId) as { id: number; member_trainer_id: number | null } | undefined;
-
+    const existing = await getRow<DbRow>(COLLECTIONS.workouts, workoutId);
     if (!existing) {
       res.status(404).json({ error: 'Workout plan not found.' });
       return;
     }
-    if (req.user!.role === 'trainer' && existing.member_trainer_id !== req.user!.trainer_id) {
+    const member = await getMemberById(Number(existing.member_id));
+    if (req.user!.role === 'trainer' && Number(member?.trainer_id) !== Number(req.user!.trainer_id)) {
       res.status(403).json({ error: 'Not authorized to remove this workout plan.' });
       return;
     }
-
-    db.prepare(`DELETE FROM workout_plans WHERE id = ?`).run(workoutId);
+    await deleteRow(COLLECTIONS.workouts, workoutId);
     res.json({ ok: true });
   } catch (err) {
     console.error('Delete workout error:', err);
@@ -1728,61 +1581,56 @@ app.delete('/api/workouts/:id', requireAuth, requireRole('trainer', 'admin'), (r
 
 // -------------------- DIET PLANS --------------------
 
-app.get('/api/diets', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/diets', requireAuth, async (req: AuthRequest, res) => {
   try {
     const memberFilter = req.query.memberId ? Number(req.query.memberId) : null;
     const category = String(req.query.category || '').trim();
-    const whereClauses: string[] = [];
-    const params: (string | number)[] = [];
 
+    const [diets, members, users, trainers] = await Promise.all([
+      loadRows(COLLECTIONS.diets),
+      loadRows(COLLECTIONS.members),
+      loadRows(COLLECTIONS.users),
+      loadRows(COLLECTIONS.trainers),
+    ]);
+    const memberById = new Map(members.map((m) => [Number(m.id), m]));
+    const userById = new Map(users.map((u) => [Number(u.id), u]));
+    const trainerById = new Map(trainers.map((t) => [Number(t.id), t]));
+
+    let rows = diets;
     if (req.user!.role === 'member') {
-      whereClauses.push('d.member_id = ?');
-      params.push(req.user!.member_id ?? -1);
+      rows = rows.filter((d) => Number(d.member_id) === Number(req.user!.member_id ?? -1));
     } else if (req.user!.role === 'trainer') {
-      whereClauses.push('m.trainer_id = ?');
-      params.push(req.user!.trainer_id ?? -1);
-      if (memberFilter) {
-        whereClauses.push('d.member_id = ?');
-        params.push(memberFilter);
-      }
+      const assignedIds = members.filter((m) => Number(m.trainer_id) === Number(req.user!.trainer_id ?? -1)).map((m) => Number(m.id));
+      rows = rows.filter((d) => assignedIds.includes(Number(d.member_id)));
+      if (memberFilter) rows = rows.filter((d) => Number(d.member_id) === memberFilter);
     } else if (memberFilter) {
-      whereClauses.push('d.member_id = ?');
-      params.push(memberFilter);
+      rows = rows.filter((d) => Number(d.member_id) === memberFilter);
     }
-
     if (category && ['Breakfast', 'Lunch', 'Dinner', 'Snacks'].includes(category)) {
-      whereClauses.push('d.meal_category = ?');
-      params.push(category);
+      rows = rows.filter((d) => d.meal_category === category);
     }
 
-    const whereSQL = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
-    const rows = db
-      .prepare(
-        `SELECT d.*, mu.full_name as member_name, m.member_code, tu.full_name as trainer_name
-         FROM diet_plans d
-         JOIN members m ON m.id = d.member_id
-         JOIN users mu ON mu.id = m.user_id
-         JOIN trainers t ON t.id = d.trainer_id
-         JOIN users tu ON tu.id = t.user_id
-         ${whereSQL}
-         ORDER BY CASE d.meal_category
-           WHEN 'Breakfast' THEN 1
-           WHEN 'Lunch' THEN 2
-           WHEN 'Snacks' THEN 3
-           ELSE 4 END, d.id DESC`
-      )
-      .all(...params);
-    res.json({ items: rows });
+    const mealOrder: Record<string, number> = { Breakfast: 1, Lunch: 2, Snacks: 3, Dinner: 4 };
+    const items: DbRow[] = rows
+      .map((d) => {
+        const m = memberById.get(Number(d.member_id));
+        const mu = m ? userById.get(Number(m.user_id)) : null;
+        const t = trainerById.get(Number(d.trainer_id));
+        const tu = t ? userById.get(Number(t.user_id)) : null;
+        return { ...d, member_name: mu?.full_name, member_code: m?.member_code, trainer_name: tu?.full_name };
+      })
+      .sort((a: DbRow, b: DbRow) => (mealOrder[String(a.meal_category)] || 9) - (mealOrder[String(b.meal_category)] || 9) || Number(b.id) - Number(a.id));
+
+    res.json({ items });
   } catch (err) {
     console.error('List diets error:', err);
     res.status(500).json({ error: 'Failed to load diet plans.' });
   }
 });
 
-app.post('/api/diets', requireAuth, requireRole('trainer', 'admin'), (req: AuthRequest, res) => {
+app.post('/api/diets', requireAuth, requireRole('trainer', 'admin'), async (req: AuthRequest, res) => {
   try {
-    const { member_id, meal_category, meal_name, food_items, quantity, calories, protein_grams, notes } =
-      req.body ?? {};
+    const { member_id, meal_category, meal_name, food_items, quantity, calories, protein_grams, notes } = req.body ?? {};
     if (!member_id || !meal_category || !meal_name || !food_items || !quantity) {
       res.status(400).json({ error: 'Member, meal category, meal name, food items, and quantity are required.' });
       return;
@@ -1792,101 +1640,75 @@ app.post('/api/diets', requireAuth, requireRole('trainer', 'admin'), (req: AuthR
       return;
     }
 
-    const member = db.prepare(`SELECT id, user_id, trainer_id FROM members WHERE id = ?`).get(Number(member_id)) as
-      | { id: number; user_id: number; trainer_id: number | null }
-      | undefined;
+    const member = await getMemberById(Number(member_id));
     if (!member) {
       res.status(404).json({ error: 'Member not found.' });
       return;
     }
-    if (req.user!.role === 'trainer' && member.trainer_id !== req.user!.trainer_id) {
+    if (req.user!.role === 'trainer' && Number(member.trainer_id) !== Number(req.user!.trainer_id)) {
       res.status(403).json({ error: 'You can only assign diet plans to your assigned members.' });
       return;
     }
-
     const trainerId = req.user!.trainer_id || member.trainer_id;
     if (!trainerId) {
       res.status(400).json({ error: 'Member must have an assigned trainer first.' });
       return;
     }
 
-    const r = db
-      .prepare(
-        `INSERT INTO diet_plans (member_id, trainer_id, meal_category, meal_name, food_items, quantity, calories, protein_grams, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        member.id,
-        trainerId,
-        meal_category,
-        String(meal_name).trim(),
-        String(food_items).trim(),
-        String(quantity).trim(),
-        Math.max(0, Number(calories) || 0),
-        Math.max(0, Number(protein_grams) || 0),
-        String(notes || '').trim()
-      );
+    const id = await insertRow(COLLECTIONS.diets, {
+      member_id: Number(member.id),
+      trainer_id: Number(trainerId),
+      meal_category,
+      meal_name: String(meal_name).trim(),
+      food_items: String(food_items).trim(),
+      quantity: String(quantity).trim(),
+      calories: Math.max(0, Number(calories) || 0),
+      protein_grams: Math.max(0, Number(protein_grams) || 0),
+      notes: String(notes || '').trim(),
+      created_at: sqlNow(),
+      updated_at: sqlNow(),
+    });
 
-    createNotification(
-      member.user_id,
-      'Diet Plan Assigned',
-      `New ${meal_category} meal "${String(meal_name).trim()}" (${Math.max(0, Number(calories) || 0)} kcal) has been added to your diet plan.`,
-      'diet'
-    );
-
-    res.status(201).json({ id: Number(r.lastInsertRowid) });
+    await createNotification(Number(member.user_id), 'Diet Plan Assigned', `New ${meal_category} meal "${String(meal_name).trim()}" (${Math.max(0, Number(calories) || 0)} kcal) has been added to your diet plan.`, 'diet');
+    res.status(201).json({ id });
   } catch (err) {
     console.error('Create diet error:', err);
     res.status(500).json({ error: 'Failed to create diet plan.' });
   }
 });
 
-app.patch('/api/diets/:id', requireAuth, requireRole('trainer', 'admin'), (req: AuthRequest, res) => {
+app.patch('/api/diets/:id', requireAuth, requireRole('trainer', 'admin'), async (req: AuthRequest, res) => {
   try {
     const dietId = Number(req.params.id);
-    const existing = db
-      .prepare(
-        `SELECT d.*, m.user_id as member_user_id, m.trainer_id as member_trainer_id
-         FROM diet_plans d JOIN members m ON m.id = d.member_id WHERE d.id = ?`
-      )
-      .get(dietId) as Record<string, any> | undefined;
-
+    const existing = await getRow<DbRow>(COLLECTIONS.diets, dietId);
     if (!existing) {
       res.status(404).json({ error: 'Diet plan not found.' });
       return;
     }
-    if (req.user!.role === 'trainer' && existing.member_trainer_id !== req.user!.trainer_id) {
+    const member = await getMemberById(Number(existing.member_id));
+    if (!member) {
+      res.status(404).json({ error: 'Member not found.' });
+      return;
+    }
+    if (req.user!.role === 'trainer' && Number(member.trainer_id) !== Number(req.user!.trainer_id)) {
       res.status(403).json({ error: 'Not authorized to update this diet plan.' });
       return;
     }
 
     const { meal_category, meal_name, food_items, quantity, calories, protein_grams, notes } = req.body ?? {};
-    const validCat = ['Breakfast', 'Lunch', 'Dinner', 'Snacks'].includes(meal_category)
-      ? meal_category
-      : existing.meal_category;
+    const validCat = ['Breakfast', 'Lunch', 'Dinner', 'Snacks'].includes(meal_category) ? meal_category : existing.meal_category;
+    await updateRow(COLLECTIONS.diets, dietId, {
+      meal_category: validCat,
+      meal_name: meal_name ? String(meal_name).trim() : existing.meal_name,
+      food_items: food_items ? String(food_items).trim() : existing.food_items,
+      quantity: quantity ? String(quantity).trim() : existing.quantity,
+      calories: calories !== undefined ? Math.max(0, Number(calories)) : existing.calories,
+      protein_grams: protein_grams !== undefined ? Math.max(0, Number(protein_grams)) : existing.protein_grams,
+      notes: notes !== undefined ? String(notes).trim() : existing.notes,
+      updated_at: sqlNow(),
+    });
 
-    db.prepare(
-      `UPDATE diet_plans
-       SET meal_category = ?, meal_name = ?, food_items = ?, quantity = ?, calories = ?, protein_grams = ?, notes = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(
-      validCat,
-      meal_name ? String(meal_name).trim() : existing.meal_name,
-      food_items ? String(food_items).trim() : existing.food_items,
-      quantity ? String(quantity).trim() : existing.quantity,
-      calories !== undefined ? Math.max(0, Number(calories)) : existing.calories,
-      protein_grams !== undefined ? Math.max(0, Number(protein_grams)) : existing.protein_grams,
-      notes !== undefined ? String(notes).trim() : existing.notes,
-      dietId
-    );
-
-    createNotification(
-      existing.member_user_id,
-      'Diet Plan Updated',
-      `Your ${validCat} meal "${meal_name ? String(meal_name).trim() : existing.meal_name}" has been updated.`,
-      'diet'
-    );
-
+    await createNotification(Number(member.user_id), 'Diet Plan Updated', `Your ${validCat} meal "${meal_name ? String(meal_name).trim() : existing.meal_name}" has been updated.`, 'diet');
     res.json({ ok: true });
   } catch (err) {
     console.error('Update diet error:', err);
@@ -1894,25 +1716,20 @@ app.patch('/api/diets/:id', requireAuth, requireRole('trainer', 'admin'), (req: 
   }
 });
 
-app.delete('/api/diets/:id', requireAuth, requireRole('trainer', 'admin'), (req: AuthRequest, res) => {
+app.delete('/api/diets/:id', requireAuth, requireRole('trainer', 'admin'), async (req: AuthRequest, res) => {
   try {
     const dietId = Number(req.params.id);
-    const existing = db
-      .prepare(
-        `SELECT d.id, m.trainer_id as member_trainer_id FROM diet_plans d JOIN members m ON m.id = d.member_id WHERE d.id = ?`
-      )
-      .get(dietId) as { id: number; member_trainer_id: number | null } | undefined;
-
+    const existing = await getRow<DbRow>(COLLECTIONS.diets, dietId);
     if (!existing) {
       res.status(404).json({ error: 'Diet plan not found.' });
       return;
     }
-    if (req.user!.role === 'trainer' && existing.member_trainer_id !== req.user!.trainer_id) {
+    const member = await getMemberById(Number(existing.member_id));
+    if (req.user!.role === 'trainer' && Number(member?.trainer_id) !== Number(req.user!.trainer_id)) {
       res.status(403).json({ error: 'Not authorized to delete this diet plan.' });
       return;
     }
-
-    db.prepare(`DELETE FROM diet_plans WHERE id = ?`).run(dietId);
+    await deleteRow(COLLECTIONS.diets, dietId);
     res.json({ ok: true });
   } catch (err) {
     console.error('Delete diet error:', err);
@@ -1922,90 +1739,75 @@ app.delete('/api/diets/:id', requireAuth, requireRole('trainer', 'admin'), (req:
 
 // -------------------- ATTENDANCE MANAGEMENT --------------------
 
-app.get('/api/attendance', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/attendance', requireAuth, async (req: AuthRequest, res) => {
   try {
     const dateFilter = String(req.query.date || '').trim();
     const monthFilter = String(req.query.month || todayISO().slice(0, 7)).trim();
     const memberFilter = req.query.memberId ? Number(req.query.memberId) : null;
 
-    const whereClauses: string[] = [];
-    const params: (string | number)[] = [];
+    const [attendance, members, users, trainers] = await Promise.all([
+      loadRows(COLLECTIONS.attendance),
+      loadRows(COLLECTIONS.members),
+      loadRows(COLLECTIONS.users),
+      loadRows(COLLECTIONS.trainers),
+    ]);
+    const memberById = new Map(members.map((m) => [Number(m.id), m]));
+    const userById = new Map(users.map((u) => [Number(u.id), u]));
+    const trainerById = new Map(trainers.map((t) => [Number(t.id), t]));
 
+    let rows = attendance;
     if (req.user!.role === 'member') {
-      whereClauses.push('a.member_id = ?');
-      params.push(req.user!.member_id ?? -1);
+      rows = rows.filter((a) => Number(a.member_id) === Number(req.user!.member_id ?? -1));
     } else if (req.user!.role === 'trainer') {
-      whereClauses.push('m.trainer_id = ?');
-      params.push(req.user!.trainer_id ?? -1);
-      if (memberFilter) {
-        whereClauses.push('a.member_id = ?');
-        params.push(memberFilter);
-      }
+      const assignedIds = members.filter((m) => Number(m.trainer_id) === Number(req.user!.trainer_id ?? -1)).map((m) => Number(m.id));
+      rows = rows.filter((a) => assignedIds.includes(Number(a.member_id)));
+      if (memberFilter) rows = rows.filter((a) => Number(a.member_id) === memberFilter);
     } else if (memberFilter) {
-      whereClauses.push('a.member_id = ?');
-      params.push(memberFilter);
+      rows = rows.filter((a) => Number(a.member_id) === memberFilter);
     }
 
     if (dateFilter) {
-      whereClauses.push('a.date = ?');
-      params.push(dateFilter);
+      rows = rows.filter((a) => String(a.date) === dateFilter);
     } else if (monthFilter) {
-      whereClauses.push("substr(a.date, 1, 7) = ?");
-      params.push(monthFilter);
+      rows = rows.filter((a) => String(a.date).startsWith(monthFilter));
     }
 
-    const whereSQL = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
-    const items = db
-      .prepare(
-        `SELECT a.*, u.full_name as member_name, m.member_code, tu.full_name as trainer_name
-         FROM attendance a
-         JOIN members m ON m.id = a.member_id
-         JOIN users u ON u.id = m.user_id
-         LEFT JOIN trainers t ON t.id = m.trainer_id
-         LEFT JOIN users tu ON tu.id = t.user_id
-         ${whereSQL}
-         ORDER BY a.date DESC, a.check_in_time DESC`
-      )
-      .all(...params);
+    const items: DbRow[] = rows
+      .map((a) => {
+        const m = memberById.get(Number(a.member_id));
+        const u = m ? userById.get(Number(m.user_id)) : null;
+        const t = m ? trainerById.get(Number(m.trainer_id)) : null;
+        const tu = t ? userById.get(Number(t.user_id)) : null;
+        return { ...a, member_name: u?.full_name, member_code: m?.member_code, trainer_name: tu?.full_name };
+      })
+      .sort((a: DbRow, b: DbRow) => String(b.date).localeCompare(String(a.date)) || String(b.check_in_time).localeCompare(String(a.check_in_time)));
+
+    const summaryMap = new Map<string, number>();
+    for (const a of rows) {
+      const d = String(a.date);
+      summaryMap.set(d, (summaryMap.get(d) || 0) + 1);
+    }
+    const monthlySummary = Array.from(summaryMap.entries())
+      .map(([date, check_ins]) => ({ date, check_ins }))
+      .sort((a, b) => a.date.localeCompare(b.date));
 
     const today = todayISO();
-    const monthlySummary = db
-      .prepare(
-        `SELECT a.date, COUNT(*) as check_ins
-         FROM attendance a
-         JOIN members m ON m.id = a.member_id
-         ${whereSQL}
-         GROUP BY a.date
-         ORDER BY a.date ASC`
-      )
-      .all(...params);
+    let todayRows = attendance.filter((a) => String(a.date) === today);
+    if (req.user!.role === 'trainer') {
+      const assignedIds = members.filter((m) => Number(m.trainer_id) === Number(req.user!.trainer_id ?? -1)).map((m) => Number(m.id));
+      todayRows = todayRows.filter((a) => assignedIds.includes(Number(a.member_id)));
+    } else if (req.user!.role === 'member') {
+      todayRows = todayRows.filter((a) => Number(a.member_id) === Number(req.user!.member_id ?? -1));
+    }
 
-    const todayRow = db
-      .prepare(
-        `SELECT COUNT(*) as cnt FROM attendance a JOIN members m ON m.id = a.member_id
-         WHERE a.date = ? ${req.user!.role === 'trainer' ? 'AND m.trainer_id = ?' : req.user!.role === 'member' ? 'AND a.member_id = ?' : ''}`
-      )
-      .get(
-        ...(req.user!.role === 'trainer'
-          ? [today, req.user!.trainer_id ?? -1]
-          : req.user!.role === 'member'
-            ? [today, req.user!.member_id ?? -1]
-            : [today])
-      ) as { cnt: number };
-
-    res.json({
-      items,
-      monthlySummary,
-      todayCount: todayRow.cnt,
-      month: monthFilter,
-    });
+    res.json({ items, monthlySummary, todayCount: todayRows.length, month: monthFilter });
   } catch (err) {
     console.error('List attendance error:', err);
     res.status(500).json({ error: 'Failed to load attendance records.' });
   }
 });
 
-app.post('/api/attendance/check-in', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/attendance/check-in', requireAuth, async (req: AuthRequest, res) => {
   try {
     let targetMemberId = req.user!.member_id;
     if (req.user!.role === 'admin' && req.body?.member_id) {
@@ -2017,10 +1819,8 @@ app.post('/api/attendance/check-in', requireAuth, (req: AuthRequest, res) => {
     }
 
     const today = todayISO();
-    const existing = db
-      .prepare(`SELECT id, check_in_time FROM attendance WHERE member_id = ? AND date = ?`)
-      .get(targetMemberId, today) as { id: number; check_in_time: string } | undefined;
-
+    const attendance = await loadRows(COLLECTIONS.attendance);
+    const existing = attendance.find((a) => Number(a.member_id) === Number(targetMemberId) && String(a.date) === today);
     if (existing) {
       res.status(409).json({
         error: `Attendance already marked for today (${today}) at ${existing.check_in_time}. Duplicate entries on the same day are not allowed.`,
@@ -2030,22 +1830,20 @@ app.post('/api/attendance/check-in', requireAuth, (req: AuthRequest, res) => {
 
     const checkInTime = nowTimeHHMM();
     const notes = String(req.body?.notes || '').trim();
-    const r = db
-      .prepare(`INSERT INTO attendance (member_id, date, check_in_time, notes) VALUES (?, ?, ?, ?)`)
-      .run(targetMemberId, today, checkInTime, notes);
-
-    res.status(201).json({ id: Number(r.lastInsertRowid), date: today, check_in_time: checkInTime });
-  } catch (err: any) {
-    if (String(err?.message || '').includes('UNIQUE')) {
+    const row = await insertAttendanceOnce({ member_id: Number(targetMemberId), date: today, check_in_time: checkInTime, check_out_time: null, notes });
+    if (!row) {
       res.status(409).json({ error: 'Duplicate attendance entry for today is not permitted.' });
       return;
     }
+
+    res.status(201).json({ id: row.id, date: today, check_in_time: checkInTime });
+  } catch (err) {
     console.error('Check-in error:', err);
     res.status(500).json({ error: 'Failed to mark attendance check-in.' });
   }
 });
 
-app.post('/api/attendance/check-out', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/attendance/check-out', requireAuth, async (req: AuthRequest, res) => {
   try {
     let targetMemberId = req.user!.member_id;
     if (req.user!.role === 'admin' && req.body?.member_id) {
@@ -2057,10 +1855,8 @@ app.post('/api/attendance/check-out', requireAuth, (req: AuthRequest, res) => {
     }
 
     const today = todayISO();
-    const existing = db
-      .prepare(`SELECT id, check_out_time FROM attendance WHERE member_id = ? AND date = ?`)
-      .get(targetMemberId, today) as { id: number; check_out_time: string | null } | undefined;
-
+    const attendance = await loadRows(COLLECTIONS.attendance);
+    const existing = attendance.find((a) => Number(a.member_id) === Number(targetMemberId) && String(a.date) === today);
     if (!existing) {
       res.status(404).json({ error: 'No active check-in found for today. Please check in first.' });
       return;
@@ -2071,7 +1867,7 @@ app.post('/api/attendance/check-out', requireAuth, (req: AuthRequest, res) => {
     }
 
     const checkOutTime = nowTimeHHMM();
-    db.prepare(`UPDATE attendance SET check_out_time = ? WHERE id = ?`).run(checkOutTime, existing.id);
+    await updateRow(COLLECTIONS.attendance, existing.id, { check_out_time: checkOutTime });
     res.json({ date: today, check_out_time: checkOutTime });
   } catch (err) {
     console.error('Check-out error:', err);
@@ -2081,38 +1877,35 @@ app.post('/api/attendance/check-out', requireAuth, (req: AuthRequest, res) => {
 
 // -------------------- FITNESS PROGRESS TRACKING --------------------
 
-app.get('/api/progress', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/progress', requireAuth, async (req: AuthRequest, res) => {
   try {
     const memberFilter = req.query.memberId ? Number(req.query.memberId) : null;
-    const whereClauses: string[] = [];
-    const params: (string | number)[] = [];
+    const [progress, members, users] = await Promise.all([
+      loadRows(COLLECTIONS.progress),
+      loadRows(COLLECTIONS.members),
+      loadRows(COLLECTIONS.users),
+    ]);
+    const memberById = new Map(members.map((m) => [Number(m.id), m]));
+    const userById = new Map(users.map((u) => [Number(u.id), u]));
 
+    let rows = progress;
     if (req.user!.role === 'member') {
-      whereClauses.push('fp.member_id = ?');
-      params.push(req.user!.member_id ?? -1);
+      rows = rows.filter((p) => Number(p.member_id) === Number(req.user!.member_id ?? -1));
     } else if (req.user!.role === 'trainer') {
-      whereClauses.push('m.trainer_id = ?');
-      params.push(req.user!.trainer_id ?? -1);
-      if (memberFilter) {
-        whereClauses.push('fp.member_id = ?');
-        params.push(memberFilter);
-      }
+      const assignedIds = members.filter((m) => Number(m.trainer_id) === Number(req.user!.trainer_id ?? -1)).map((m) => Number(m.id));
+      rows = rows.filter((p) => assignedIds.includes(Number(p.member_id)));
+      if (memberFilter) rows = rows.filter((p) => Number(p.member_id) === memberFilter);
     } else if (memberFilter) {
-      whereClauses.push('fp.member_id = ?');
-      params.push(memberFilter);
+      rows = rows.filter((p) => Number(p.member_id) === memberFilter);
     }
 
-    const whereSQL = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
-    const items = db
-      .prepare(
-        `SELECT fp.*, u.full_name as member_name, m.member_code
-         FROM fitness_progress fp
-         JOIN members m ON m.id = fp.member_id
-         JOIN users u ON u.id = m.user_id
-         ${whereSQL}
-         ORDER BY fp.recorded_date ASC, fp.id ASC`
-      )
-      .all(...params);
+    const items: DbRow[] = rows
+      .map((p) => {
+        const m = memberById.get(Number(p.member_id));
+        const u = m ? userById.get(Number(m.user_id)) : null;
+        return { ...p, member_name: u?.full_name, member_code: m?.member_code };
+      })
+      .sort((a: DbRow, b: DbRow) => String(a.recorded_date).localeCompare(String(b.recorded_date)) || Number(a.id) - Number(b.id));
 
     res.json({ items });
   } catch (err) {
@@ -2121,34 +1914,21 @@ app.get('/api/progress', requireAuth, (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/progress', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/progress', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const {
-      member_id,
-      recorded_date,
-      weight_kg,
-      height_cm,
-      body_fat_pct,
-      chest_cm,
-      waist_cm,
-      arm_cm,
-      notes,
-    } = req.body ?? {};
-
-    let targetMemberId = req.user!.role === 'member' ? req.user!.member_id : Number(member_id);
+    const { member_id, recorded_date, weight_kg, height_cm, body_fat_pct, chest_cm, waist_cm, arm_cm, notes } = req.body ?? {};
+    const targetMemberId = req.user!.role === 'member' ? req.user!.member_id : Number(member_id);
     if (!targetMemberId) {
       res.status(400).json({ error: 'Target member is required.' });
       return;
     }
 
-    const member = db.prepare(`SELECT id, trainer_id FROM members WHERE id = ?`).get(targetMemberId) as
-      | { id: number; trainer_id: number | null }
-      | undefined;
+    const member = await getMemberById(Number(targetMemberId));
     if (!member) {
       res.status(404).json({ error: 'Member not found.' });
       return;
     }
-    if (req.user!.role === 'trainer' && member.trainer_id !== req.user!.trainer_id) {
+    if (req.user!.role === 'trainer' && Number(member.trainer_id) !== Number(req.user!.trainer_id)) {
       res.status(403).json({ error: 'You can only record progress for your assigned members.' });
       return;
     }
@@ -2162,26 +1942,21 @@ app.post('/api/progress', requireAuth, (req: AuthRequest, res) => {
 
     const bmi = Number((w / Math.pow(h / 100, 2)).toFixed(1));
     const dateVal = recorded_date || todayISO();
+    const id = await insertRow(COLLECTIONS.progress, {
+      member_id: Number(member.id),
+      recorded_date: dateVal,
+      weight_kg: w,
+      height_cm: h,
+      bmi,
+      body_fat_pct: body_fat_pct !== undefined && body_fat_pct !== '' ? Number(body_fat_pct) : null,
+      chest_cm: chest_cm !== undefined && chest_cm !== '' ? Number(chest_cm) : null,
+      waist_cm: waist_cm !== undefined && waist_cm !== '' ? Number(waist_cm) : null,
+      arm_cm: arm_cm !== undefined && arm_cm !== '' ? Number(arm_cm) : null,
+      notes: String(notes || '').trim(),
+      created_at: sqlNow(),
+    });
 
-    const r = db
-      .prepare(
-        `INSERT INTO fitness_progress (member_id, recorded_date, weight_kg, height_cm, bmi, body_fat_pct, chest_cm, waist_cm, arm_cm, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        member.id,
-        dateVal,
-        w,
-        h,
-        bmi,
-        body_fat_pct !== undefined && body_fat_pct !== '' ? Number(body_fat_pct) : null,
-        chest_cm !== undefined && chest_cm !== '' ? Number(chest_cm) : null,
-        waist_cm !== undefined && waist_cm !== '' ? Number(waist_cm) : null,
-        arm_cm !== undefined && arm_cm !== '' ? Number(arm_cm) : null,
-        String(notes || '').trim()
-      );
-
-    res.status(201).json({ id: Number(r.lastInsertRowid), bmi });
+    res.status(201).json({ id, bmi });
   } catch (err) {
     console.error('Create progress error:', err);
     res.status(500).json({ error: 'Failed to save fitness progress.' });
@@ -2190,25 +1965,23 @@ app.post('/api/progress', requireAuth, (req: AuthRequest, res) => {
 
 // -------------------- NOTIFICATIONS --------------------
 
-app.get('/api/notifications', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/notifications', requireAuth, async (req: AuthRequest, res) => {
   try {
-    syncMembershipStatusesAndNotify();
-    const items = db
-      .prepare(`SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 50`)
-      .all(req.user!.id);
-    const unreadRow = db
-      .prepare(`SELECT COUNT(*) as cnt FROM notifications WHERE user_id = ? AND is_read = 0`)
-      .get(req.user!.id) as { cnt: number };
-    res.json({ items, unreadCount: unreadRow.cnt });
+    await syncMembershipStatusesAndNotify();
+    const notifications = await loadRows(COLLECTIONS.notifications);
+    const mine = notifications.filter((n) => Number(n.user_id) === Number(req.user!.id));
+    const items = [...mine].sort(byIdDesc).slice(0, 50);
+    const unreadCount = mine.filter((n) => !Number(n.is_read)).length;
+    res.json({ items, unreadCount });
   } catch (err) {
     console.error('Notifications error:', err);
     res.status(500).json({ error: 'Failed to load notifications.' });
   }
 });
 
-app.patch('/api/notifications/read-all', requireAuth, (req: AuthRequest, res) => {
+app.patch('/api/notifications/read-all', requireAuth, async (req: AuthRequest, res) => {
   try {
-    db.prepare(`UPDATE notifications SET is_read = 1 WHERE user_id = ?`).run(req.user!.id);
+    await patchWhere(COLLECTIONS.notifications, (n) => Number(n.user_id) === Number(req.user!.id), { is_read: 1 });
     res.json({ ok: true });
   } catch (err) {
     console.error('Read all notifications error:', err);
@@ -2216,10 +1989,13 @@ app.patch('/api/notifications/read-all', requireAuth, (req: AuthRequest, res) =>
   }
 });
 
-app.patch('/api/notifications/:id/read', requireAuth, (req: AuthRequest, res) => {
+app.patch('/api/notifications/:id/read', requireAuth, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
-    db.prepare(`UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`).run(id, req.user!.id);
+    const notification = await getRow<DbRow>(COLLECTIONS.notifications, id);
+    if (notification && Number(notification.user_id) === Number(req.user!.id)) {
+      await updateRow(COLLECTIONS.notifications, id, { is_read: 1 });
+    }
     res.json({ ok: true });
   } catch (err) {
     console.error('Read notification error:', err);
@@ -2242,6 +2018,18 @@ app.use('/api', (_req, res) => {
 async function startServer() {
   const PORT = parsePositiveInt(process.env.PORT, 3000);
   const isProd = process.env.NODE_ENV === 'production';
+
+  await initSchema();
+
+  // Production never auto-creates the public demo accounts. Opt in explicitly
+  // only when you intentionally want a fresh demo dataset in production.
+  if (!isProd || process.env.ALLOW_DEMO_SEED === 'true') {
+    await seedDatabaseIfEmpty();
+  } else {
+    console.log('Production: automatic demo-account seeding is disabled.');
+  }
+
+  await purgeExpiredSessions();
 
   if (!isProd) {
     const vite = await createViteServer({
@@ -2266,8 +2054,13 @@ async function startServer() {
     console.log(`IronPeak Gym Management System listening on http://0.0.0.0:${PORT}`);
   });
 
-  const sessionCleanup = setInterval(purgeExpiredSessions, 60 * 60 * 1000);
+  const sessionCleanup = setInterval(() => {
+    purgeExpiredSessions().catch((err) => console.error('Session cleanup error:', err));
+  }, 60 * 60 * 1000);
   sessionCleanup.unref();
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
