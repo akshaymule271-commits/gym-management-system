@@ -40,6 +40,13 @@ export const COLLECTIONS = {
   attendance: 'attendance',
   progress: 'fitness_progress',
   notifications: 'notifications',
+  membershipHistory: 'membership_history',
+  reminderLogs: 'membership_reminder_logs',
+  fines: 'fines',
+  attendanceExceptions: 'attendance_exceptions',
+  steamSettings: 'steam_bath_settings',
+  steamBlocks: 'steam_bath_blocks',
+  steamAppointments: 'steam_bath_appointments',
   counters: 'counters',
   locks: 'locks',
 } as const;

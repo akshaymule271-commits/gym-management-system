@@ -34,7 +34,10 @@ export interface MemberRecord {
   plan_duration: number | null;
   membership_start_date: string | null;
   membership_end_date: string | null;
-  membership_status: 'Active' | 'Expired' | 'Pending';
+  membership_status: 'Active' | 'Expiring Soon' | 'Expired' | 'Pending' | 'Pending Renewal';
+  payment_status?: 'Pending' | 'Completed' | 'Unpaid';
+  last_renewal_date?: string | null;
+  qr_token?: string;
   latest_weight?: number | null;
   latest_bmi?: number | null;
 }
@@ -60,6 +63,7 @@ export interface MembershipPlan {
   duration_days: number;
   price: number;
   benefits: string;
+  description: string;
   is_active: number;
   active_subscribers: number;
 }
@@ -132,6 +136,7 @@ export interface AttendanceRecord {
   check_in_time: string;
   check_out_time: string | null;
   notes: string;
+  duration_minutes?: number | null;
 }
 
 export interface FitnessProgressRecord {

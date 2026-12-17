@@ -1,4 +1,4 @@
-import './src/server/env.ts';
+﻿import './src/server/env.ts';
 import express from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -31,6 +31,7 @@ import {
   setRowWithId,
   updateRow,
   insertAttendanceOnce,
+  checkoutAttendanceOnce,
   sqlNow,
 } from './src/server/store.ts';
 import {
@@ -87,6 +88,48 @@ function parsePositiveInt(val: unknown, fallback: number): number {
 function asId(v: unknown): number {
   const n = Number(v);
   return Number.isFinite(n) ? n : -1;
+}
+
+function dashboardDateRange(query: express.Request['query']): { start: string; end: string; period: string } {
+  const today = todayISO();
+  const period = String(query.period || 'this_month');
+  const validDate = (value: unknown): value is string =>
+    typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+  if (period === 'custom') {
+    if (!validDate(query.startDate) || !validDate(query.endDate) || query.startDate > query.endDate) {
+      throw new Error('Choose a valid custom start and end date.');
+    }
+    return { start: query.startDate, end: query.endDate, period };
+  }
+  if (period === 'today') return { start: today, end: today, period };
+  if (period === 'this_week') return { start: addDaysISO(today, -6), end: today, period };
+  if (period === 'last_month') {
+    const monthStart = new Date(`${today.slice(0, 7)}-01T00:00:00Z`);
+    monthStart.setUTCMonth(monthStart.getUTCMonth() - 1);
+    const start = monthStart.toISOString().slice(0, 10);
+    const end = new Date(
+      Date.UTC(monthStart.getUTCFullYear(), monthStart.getUTCMonth() + 1, 0)
+    ).toISOString().slice(0, 10);
+    return { start, end, period };
+  }
+  if (period === 'quarterly') {
+    const monthStart = new Date(`${today.slice(0, 7)}-01T00:00:00Z`);
+    monthStart.setUTCMonth(monthStart.getUTCMonth() - 2);
+    return { start: monthStart.toISOString().slice(0, 10), end: today, period };
+  }
+  if (period === 'yearly') return { start: `${today.slice(0, 4)}-01-01`, end: today, period };
+  if (period === 'this_month') return { start: `${today.slice(0, 7)}-01`, end: today, period };
+  throw new Error('Unsupported dashboard date range.');
+}
+
+function displayMembershipStatus(member: DbRow, today = todayISO()): string {
+  if (member.membership_status === 'Pending') return 'Pending Renewal';
+  if (member.membership_status === 'Expired') return 'Expired';
+  if (member.membership_end_date && String(member.membership_end_date) < today) return 'Expired';
+  if (member.membership_end_date && String(member.membership_end_date) <= addDaysISO(today, 7)) {
+    return 'Expiring Soon';
+  }
+  return 'Active';
 }
 
 function includesText(hay: unknown, needle: string): boolean {
@@ -189,6 +232,7 @@ app.post('/api/auth/register', async (req, res) => {
       membership_start_date: null,
       membership_end_date: null,
       membership_status: 'Pending',
+      qr_token: crypto.randomUUID(),
       created_at: sqlNow(),
     });
 
@@ -411,23 +455,32 @@ app.post('/api/auth/reset-password', async (req, res) => {
 
 // -------------------- DASHBOARDS --------------------
 
-app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), async (_req, res) => {
+app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     await syncMembershipStatusesAndNotify();
+    const range = dashboardDateRange(req.query);
     const today = todayISO();
+    const in7Days = addDaysISO(today, 7);
     const in14Days = addDaysISO(today, 14);
+    const last29Days = addDaysISO(today, -29);
 
-    const [members, trainers, attendance, payments, plans, users] = await Promise.all([
+    const [members, trainers, attendance, payments, plans, users, fines, workouts] = await Promise.all([
       loadRows(COLLECTIONS.members),
       loadRows(COLLECTIONS.trainers),
       loadRows(COLLECTIONS.attendance),
       loadRows(COLLECTIONS.payments),
       loadRows(COLLECTIONS.plans),
       loadRows(COLLECTIONS.users),
+      loadRows(COLLECTIONS.fines),
+      loadRows(COLLECTIONS.workouts),
     ]);
 
     const userById = new Map(users.map((u) => [Number(u.id), u]));
     const planById = new Map(plans.map((p) => [Number(p.id), p]));
+    const inRange = (date: unknown) => {
+      const value = String(date || '');
+      return !!value && value >= range.start && value <= range.end;
+    };
 
     const counts = {
       totalMembers: members.length,
@@ -436,10 +489,52 @@ app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), async (_req, 
       pendingMembers: members.filter((m) => m.membership_status === 'Pending').length,
     };
     const todayAttendance = attendance.filter((a) => String(a.date) === today).length;
+    const currentlyInside = attendance.filter((a) => !a.check_out_time).length;
+    const absentSince = (days: number) =>
+      members.filter(
+        (m) =>
+          m.membership_status === 'Active' &&
+          (!m.membership_end_date || String(m.membership_end_date) >= today) &&
+          !attendance.some(
+            (a) =>
+              Number(a.member_id) === Number(m.id) &&
+              String(a.date) >= addDaysISO(today, -days)
+          )
+      ).length;
+    const absent7Days = absentSince(7);
+    const absent15Days = absentSince(15);
+    const absent30Days = absentSince(30);
+    const attendanceByMember = new Map<number, number>();
+    for (const a of attendance) {
+      if (String(a.date) >= last29Days && String(a.date) <= today) {
+        const id = Number(a.member_id);
+        attendanceByMember.set(id, (attendanceByMember.get(id) || 0) + 1);
+      }
+    }
+    const regularAttendanceMembers = Array.from(attendanceByMember.values()).filter((n) => n >= 12).length;
+    const inactiveMembers = members.filter(
+      (m) =>
+        m.membership_status === 'Active' &&
+        !attendance.some((a) => Number(a.member_id) === Number(m.id) && String(a.date) >= last29Days)
+    ).length;
+    const upcomingCount = members.filter(
+      (m) =>
+        m.membership_status === 'Active' &&
+        m.membership_end_date &&
+        String(m.membership_end_date) >= today &&
+        String(m.membership_end_date) <= in7Days
+    ).length;
+    const newRegistrations = members.filter((m) => inRange(m.joining_date)).length;
+    const totalFineAmount = fines.reduce((sum, f) => sum + Number(f.amount || 0), 0);
 
+    const rangePayments = payments.filter((p) => inRange(p.payment_date));
     const paymentStats = {
-      totalRevenue: payments.filter((p) => p.status === 'Completed').reduce((s, p) => s + Number(p.amount || 0), 0),
-      pendingAmount: payments.filter((p) => p.status === 'Pending').reduce((s, p) => s + Number(p.amount || 0), 0),
+      totalRevenue: rangePayments
+        .filter((p) => p.status === 'Completed')
+        .reduce((s, p) => s + Number(p.amount || 0), 0),
+      pendingAmount: payments
+        .filter((p) => p.status === 'Pending')
+        .reduce((s, p) => s + Number(p.amount || 0), 0),
       pendingCount: payments.filter((p) => p.status === 'Pending').length,
     };
 
@@ -472,10 +567,15 @@ app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), async (_req, 
         return { id: py.id, receipt_number: py.receipt_number, amount: py.amount, payment_date: py.payment_date, payment_method: py.payment_method, status: py.status, member_name: u?.full_name, member_code: m?.member_code, plan_name: p?.name ?? null };
       });
 
-    const attendanceSeries = [];
-    for (let i = 6; i >= 0; i--) {
-      const d = addDaysISO(today, -i);
-      attendanceSeries.push({ date: d, label: d.slice(5), count: attendance.filter((a) => String(a.date) === d).length });
+    const dailyStart = range.start > addDaysISO(range.end, -30) ? range.start : addDaysISO(range.end, -30);
+    const attendanceCounts = new Map<string, number>();
+    for (const a of attendance) {
+      const date = String(a.date || '');
+      if (date >= dailyStart && date <= range.end) attendanceCounts.set(date, (attendanceCounts.get(date) || 0) + 1);
+    }
+    const attendanceSeries: Array<{ date: string; label: string; count: number }> = [];
+    for (let date = dailyStart; date <= range.end; date = addDaysISO(date, 1)) {
+      attendanceSeries.push({ date, label: date.slice(5), count: attendanceCounts.get(date) || 0 });
     }
 
     const byMethod = new Map<string, { method: string; total: number; count: number }>();
@@ -487,12 +587,73 @@ app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), async (_req, 
       byMethod.set(method, cur);
     }
 
+    const groupByMonth = (rows: DbRow[], field: string, completedOnly = false) => {
+      const grouped = new Map<string, number>();
+      for (const row of rows) {
+        if (completedOnly && row.status !== 'Completed') continue;
+        const date = String(row[field] || '');
+        if (!inRange(date)) continue;
+        const label = date.slice(0, 7);
+        grouped.set(label, (grouped.get(label) || 0) + 1);
+      }
+      return Array.from(grouped.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([label, value]) => ({ label, value }));
+    };
+    const monthlyRevenueMap = new Map<string, number>();
+    for (const py of rangePayments.filter((p) => p.status === 'Completed')) {
+      const label = String(py.payment_date).slice(0, 7);
+      monthlyRevenueMap.set(label, (monthlyRevenueMap.get(label) || 0) + Number(py.amount || 0));
+    }
+    const monthlyRevenue = Array.from(monthlyRevenueMap.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([label, value]) => ({ label, value }));
+
+    const statusDistribution = new Map<string, number>();
+    for (const m of members) {
+      const label = displayMembershipStatus(m, today);
+      statusDistribution.set(label, (statusDistribution.get(label) || 0) + 1);
+    }
+    const planDistributionMap = new Map<string, number>();
+    for (const m of members) {
+      const label = planById.get(Number(m.plan_id))?.name ? String(planById.get(Number(m.plan_id))!.name) : 'No plan';
+      planDistributionMap.set(label, (planDistributionMap.get(label) || 0) + 1);
+    }
+    const trainerPerformance = trainers.map((t) => {
+      const user = userById.get(Number(t.user_id));
+      const completedWorkouts = workouts.filter(
+        (w) => Number(w.trainer_id) === Number(t.id) && w.is_completed && inRange(String(w.completed_at || '').slice(0, 10))
+      ).length;
+      return {
+        label: user?.full_name ?? String(t.id),
+        members: members.filter((m) => Number(m.trainer_id) === Number(t.id)).length,
+        value: completedWorkouts,
+      };
+    });
+    const paymentStatusMap = new Map<string, number>();
+    for (const py of rangePayments) {
+      const label = String(py.status || 'Unknown');
+      paymentStatusMap.set(label, (paymentStatusMap.get(label) || 0) + 1);
+    }
+
     res.json({
       kpis: {
         ...counts,
         totalTrainers: trainers.length,
+        presentToday: todayAttendance,
         todayAttendance,
+        totalCheckInsToday: todayAttendance,
+        currentlyInside,
+        absent7Days,
+        absent15Days,
+        absent30Days,
+        upcomingExpiryMembers: upcomingCount,
+        regularAttendanceMembers,
+        inactiveMembers,
+        newRegistrations,
+        monthlyRevenue: paymentStats.totalRevenue,
         totalRevenue: paymentStats.totalRevenue,
+        totalFineAmount,
         pendingPaymentsAmount: paymentStats.pendingAmount,
         pendingPaymentsCount: paymentStats.pendingCount,
       },
@@ -501,6 +662,19 @@ app.get('/api/dashboard/admin', requireAuth, requireRole('admin'), async (_req, 
       recentPayments,
       attendanceSeries,
       revenueByMethod: Array.from(byMethod.values()),
+      charts: {
+        monthlyRevenue,
+        monthlyRegistrations: groupByMonth(members, 'joining_date'),
+        dailyAttendance: attendanceSeries,
+        monthlyAttendance: groupByMonth(attendance, 'date'),
+        memberStatusDistribution: Array.from(statusDistribution.entries()).map(([label, value]) => ({ label, value })),
+        planDistribution: Array.from(planDistributionMap.entries())
+          .map(([label, value]) => ({ label, value }))
+          .sort((a, b) => b.value - a.value),
+        trainerPerformance,
+        paymentStatus: Array.from(paymentStatusMap.entries()).map(([label, value]) => ({ label, value })),
+      },
+      filters: range,
     });
   } catch (err) {
     console.error('Admin dashboard error:', err);
@@ -673,7 +847,15 @@ app.get('/api/dashboard/member', requireAuth, requireRole('member'), async (req:
       .sort(byIdDesc)
       .slice(0, 30);
 
-    res.json({ member: memberPayload, payments: myPayments, workouts: myWorkouts, diets: myDiets, attendance: myAttendance, progress: myProgress, notifications: myNotifications });
+    const memberAttendance = attendance.filter((a) => Number(a.member_id) === Number(memberId));
+    const monthPrefix = todayISO().slice(0, 7);
+    const attendanceStats = {
+      total_days: memberAttendance.length,
+      month_days: memberAttendance.filter((a) => String(a.date).startsWith(monthPrefix)).length,
+      present_today: memberAttendance.some((a) => String(a.date) === todayISO()) ? 1 : 0,
+    };
+
+    res.json({ member: memberPayload, payments: myPayments, workouts: myWorkouts, diets: myDiets, attendance: myAttendance, attendanceStats, progress: myProgress, notifications: myNotifications });
   } catch (err) {
     console.error('Member dashboard error:', err);
     res.status(500).json({ error: 'Failed to load member dashboard.' });
@@ -692,15 +874,27 @@ app.get('/api/members', requireAuth, requireRole('admin', 'trainer'), async (req
     const page = parsePositiveInt(req.query.page, 1);
     const pageSize = Math.min(50, parsePositiveInt(req.query.pageSize, 10));
 
-    const [members, users, plans, trainers] = await Promise.all([
+    const [members, users, plans, trainers, payments, history] = await Promise.all([
       loadRows(COLLECTIONS.members),
       loadRows(COLLECTIONS.users),
       loadRows(COLLECTIONS.plans),
       loadRows(COLLECTIONS.trainers),
+      loadRows(COLLECTIONS.payments),
+      loadRows(COLLECTIONS.membershipHistory),
     ]);
     const userById = new Map(users.map((u) => [Number(u.id), u]));
     const planById = new Map(plans.map((p) => [Number(p.id), p]));
     const trainerById = new Map(trainers.map((t) => [Number(t.id), t]));
+    const latestPaymentByMember = new Map<number, string>();
+    for (const py of [...payments].sort(byIdDesc)) {
+      const id = Number(py.member_id);
+      if (!latestPaymentByMember.has(id)) latestPaymentByMember.set(id, String(py.status || 'Unpaid'));
+    }
+    const latestRenewalByMember = new Map<number, string | null>();
+    for (const h of [...history].sort(byIdDesc)) {
+      const id = Number(h.member_id);
+      if (!latestRenewalByMember.has(id)) latestRenewalByMember.set(id, h.renewal_date ? String(h.renewal_date) : null);
+    }
 
     let items: DbRow[] = members.map((m) => {
       const u = userById.get(Number(m.user_id));
@@ -718,6 +912,9 @@ app.get('/api/members', requireAuth, requireRole('admin', 'trainer'), async (req
         plan_price: plan?.price ?? null,
         plan_duration: plan?.duration_days ?? null,
         trainer_name: trainerUser?.full_name ?? null,
+        payment_status: latestPaymentByMember.get(Number(m.id)) ?? 'Unpaid',
+        last_renewal_date: latestRenewalByMember.get(Number(m.id)) ?? null,
+        membership_status: displayMembershipStatus(m),
       };
     });
 
@@ -727,7 +924,11 @@ app.get('/api/members', requireAuth, requireRole('admin', 'trainer'), async (req
       items = items.filter((m) => Number(m.trainer_id) === Number(req.query.trainerId));
     }
 
-    if (status && ['Active', 'Expired', 'Pending'].includes(status)) {
+    if (status === 'Expiring Soon') {
+      items = items.filter((m) => m.membership_status === 'Expiring Soon');
+    } else if (status === 'Pending Renewal') {
+      items = items.filter((m) => m.membership_status === 'Pending Renewal');
+    } else if (status && ['Active', 'Expired', 'Pending'].includes(status)) {
       items = items.filter((m) => m.membership_status === status);
     }
     if (q) {
@@ -746,6 +947,66 @@ app.get('/api/members', requireAuth, requireRole('admin', 'trainer'), async (req
   } catch (err) {
     console.error('List members error:', err);
     res.status(500).json({ error: 'Failed to load members.' });
+  }
+});
+
+app.get('/api/members/me/qr', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    if (req.user!.role !== 'member' || !req.user!.member_id) {
+      res.status(403).json({ error: 'Member QR passes are available to member accounts.' });
+      return;
+    }
+    const member = await getMemberById(Number(req.user!.member_id));
+    if (!member?.qr_token) {
+      res.status(404).json({ error: 'Member QR pass was not found.' });
+      return;
+    }
+    const [plans, payments, history] = await Promise.all([
+      loadRows(COLLECTIONS.plans),
+      loadRows(COLLECTIONS.payments),
+      loadRows(COLLECTIONS.membershipHistory),
+    ]);
+    const plan = plans.find((p) => Number(p.id) === Number(member.plan_id));
+    const memberPayments = payments
+      .filter((p) => Number(p.member_id) === Number(member.id))
+      .sort(byIdDesc);
+    const memberHistory = history
+      .filter((h) => Number(h.member_id) === Number(member.id))
+      .sort(byIdDesc);
+    res.json({
+      id: member.id,
+      member_code: member.member_code,
+      qr_token: member.qr_token,
+      plan_name: plan?.name ?? null,
+      membership_start_date: member.membership_start_date ?? null,
+      membership_end_date: member.membership_end_date ?? null,
+      membership_status: displayMembershipStatus(member),
+      payment_status: memberPayments[0]?.status ?? 'Unpaid',
+      last_renewal_date: memberHistory[0]?.renewal_date ?? null,
+    });
+  } catch (err) {
+    console.error('Member QR pass error:', err);
+    res.status(500).json({ error: 'Failed to load member QR pass.' });
+  }
+});
+
+app.get('/api/members/:id/qr', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const member = await getMemberById(Number(req.params.id));
+    if (!member) {
+      res.status(404).json({ error: 'Member was not found.' });
+      return;
+    }
+    const user = await getUserById(Number(member.user_id));
+    res.json({
+      id: member.id,
+      member_code: member.member_code,
+      qr_token: member.qr_token ?? null,
+      full_name: user?.full_name ?? null,
+    });
+  } catch (err) {
+    console.error('Member QR lookup error:', err);
+    res.status(500).json({ error: 'Failed to load member QR code.' });
   }
 });
 
@@ -775,11 +1036,13 @@ app.post('/api/members', requireAuth, requireRole('admin'), async (req, res) => 
     let planRow: DbRow | null = null;
     if (plan_id) {
       planRow = await getPlanById(Number(plan_id));
-      if (planRow) {
-        startDate = joinDate;
-        endDate = addDaysISO(joinDate, Number(planRow.duration_days));
-        status = 'Active';
+      if (!planRow || !planRow.is_active) {
+        res.status(400).json({ error: 'Select an active membership plan.' });
+        return;
       }
+      startDate = joinDate;
+      endDate = addDaysISO(joinDate, Number(planRow.duration_days));
+      status = 'Active';
     }
 
     const userId = await insertRow(COLLECTIONS.users, {
@@ -807,8 +1070,22 @@ app.post('/api/members', requireAuth, requireRole('admin'), async (req, res) => 
       membership_start_date: startDate,
       membership_end_date: endDate,
       membership_status: status,
+      qr_token: crypto.randomUUID(),
       created_at: sqlNow(),
     });
+
+    if (planRow && startDate && endDate) {
+      await insertRow(COLLECTIONS.membershipHistory, {
+        member_id: memberId,
+        plan_id: Number(planRow.id),
+        start_date: startDate,
+        end_date: endDate,
+        renewal_date: startDate,
+        payment_id: null,
+        notes: '',
+        created_at: sqlNow(),
+      });
+    }
 
     await createNotification(userId, 'Membership Profile Created', `Welcome ${String(full_name).trim()}! Your member ID is ${memberCode}.`, 'membership');
     res.status(201).json({ id: memberId, member_code: memberCode });
@@ -871,22 +1148,34 @@ app.delete('/api/members/:id', requireAuth, requireRole('admin'), async (req, re
     const userId = Number(existing.user_id);
     await deleteRow(COLLECTIONS.users, userId);
     // clean related collections
-    const [members, sessions, tokens, payments, workouts, diets, attendance, progress, notifications] = await Promise.all([
+    const [
+      members, sessions, tokens, payments, workouts, diets, attendance, progress, notifications,
+      history, reminderLogs, fines, exceptions, steamAppointments,
+    ] = await Promise.all([
       loadRows(COLLECTIONS.members), loadRows(COLLECTIONS.sessions), loadRows(COLLECTIONS.passwordResetTokens),
       loadRows(COLLECTIONS.payments), loadRows(COLLECTIONS.workouts), loadRows(COLLECTIONS.diets),
       loadRows(COLLECTIONS.attendance), loadRows(COLLECTIONS.progress), loadRows(COLLECTIONS.notifications),
+      loadRows(COLLECTIONS.membershipHistory), loadRows(COLLECTIONS.reminderLogs), loadRows(COLLECTIONS.fines),
+      loadRows(COLLECTIONS.attendanceExceptions), loadRows(COLLECTIONS.steamAppointments),
     ]);
     const memberIds = members.filter((m) => Number(m.user_id) === userId).map((m) => Number(m.id));
+    const deleteForMembers = (rows: DbRow[]) =>
+      rows.filter((row) => memberIds.includes(Number(row.member_id))).map((row) => row.id);
     await Promise.all([
       deleteRows(COLLECTIONS.members, members.filter((m) => Number(m.user_id) === userId).map((m) => m.id)),
       deleteRows(COLLECTIONS.sessions, sessions.filter((s) => Number(s.user_id) === userId).map((s) => s.id)),
       deleteRows(COLLECTIONS.passwordResetTokens, tokens.filter((t) => Number(t.user_id) === userId).map((t) => t.id)),
       deleteRows(COLLECTIONS.notifications, notifications.filter((n) => Number(n.user_id) === userId).map((n) => n.id)),
-      deleteRows(COLLECTIONS.payments, payments.filter((p) => memberIds.includes(Number(p.member_id))).map((p) => p.id)),
-      deleteRows(COLLECTIONS.workouts, workouts.filter((w) => memberIds.includes(Number(w.member_id))).map((w) => w.id)),
-      deleteRows(COLLECTIONS.diets, diets.filter((d) => memberIds.includes(Number(d.member_id))).map((d) => d.id)),
-      deleteRows(COLLECTIONS.attendance, attendance.filter((a) => memberIds.includes(Number(a.member_id))).map((a) => a.id)),
-      deleteRows(COLLECTIONS.progress, progress.filter((p) => memberIds.includes(Number(p.member_id))).map((p) => p.id)),
+      deleteRows(COLLECTIONS.payments, deleteForMembers(payments)),
+      deleteRows(COLLECTIONS.workouts, deleteForMembers(workouts)),
+      deleteRows(COLLECTIONS.diets, deleteForMembers(diets)),
+      deleteRows(COLLECTIONS.attendance, deleteForMembers(attendance)),
+      deleteRows(COLLECTIONS.progress, deleteForMembers(progress)),
+      deleteRows(COLLECTIONS.membershipHistory, deleteForMembers(history)),
+      deleteRows(COLLECTIONS.reminderLogs, deleteForMembers(reminderLogs)),
+      deleteRows(COLLECTIONS.fines, deleteForMembers(fines)),
+      deleteRows(COLLECTIONS.attendanceExceptions, deleteForMembers(exceptions)),
+      deleteRows(COLLECTIONS.steamAppointments, deleteForMembers(steamAppointments)),
     ]);
     res.json({ ok: true });
   } catch (err) {
@@ -937,10 +1226,24 @@ app.post('/api/members/:id/assign-plan', requireAuth, requireRole('admin'), asyn
       res.status(404).json({ error: 'Member or membership plan not found.' });
       return;
     }
+    if (!plan.is_active) {
+      res.status(400).json({ error: 'Select an active membership plan.' });
+      return;
+    }
 
     const start = start_date || todayISO();
     const end = addDaysISO(start, Number(plan.duration_days));
     await updateRow(COLLECTIONS.members, memberId, { plan_id: Number(plan.id), membership_start_date: start, membership_end_date: end, membership_status: 'Active' });
+    await insertRow(COLLECTIONS.membershipHistory, {
+      member_id: memberId,
+      plan_id: Number(plan.id),
+      start_date: start,
+      end_date: end,
+      renewal_date: start,
+      payment_id: null,
+      notes: '',
+      created_at: sqlNow(),
+    });
     await createNotification(Number(member.user_id), 'Membership Plan Assigned', `Your ${plan.name} plan is active from ${start} to ${end}.`, 'membership');
     res.json({ start_date: start, end_date: end, status: 'Active' });
   } catch (err) {
@@ -952,7 +1255,7 @@ app.post('/api/members/:id/assign-plan', requireAuth, requireRole('admin'), asyn
 app.post('/api/members/:id/renew', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const memberId = Number(req.params.id);
-    const { plan_id } = req.body ?? {};
+    const { plan_id, payment_method, transaction_id } = req.body ?? {};
     const member = await getMemberById(memberId);
     if (!member) {
       res.status(404).json({ error: 'Member not found.' });
@@ -960,19 +1263,57 @@ app.post('/api/members/:id/renew', requireAuth, requireRole('admin'), async (req
     }
     const chosenPlanId = plan_id ? Number(plan_id) : Number(member.plan_id);
     const plan = await getPlanById(chosenPlanId);
-    if (!plan) {
-      res.status(400).json({ error: 'Please select a valid membership plan to renew.' });
+    if (!plan || !plan.is_active) {
+      res.status(400).json({ error: 'Please select a valid active membership plan to renew.' });
+      return;
+    }
+    const method = String(payment_method || '').trim();
+    const txnId = String(transaction_id || '').trim();
+    if (!method || !txnId) {
+      res.status(400).json({ error: 'Payment method and transaction ID are required for renewal.' });
       return;
     }
 
     const today = todayISO();
-    const baseStart = member.membership_status === 'Active' && member.membership_end_date && String(member.membership_end_date) >= today ? String(member.membership_end_date) : today;
-    const newStart = member.membership_status === 'Active' && member.membership_start_date ? String(member.membership_start_date) : today;
-    const newEnd = addDaysISO(baseStart, Number(plan.duration_days));
+    const newStart =
+      member.membership_status === 'Active' && member.membership_end_date && String(member.membership_end_date) >= today
+        ? addDaysISO(String(member.membership_end_date), 1)
+        : today;
+    const newEnd = addDaysISO(newStart, Number(plan.duration_days));
 
-    await updateRow(COLLECTIONS.members, memberId, { plan_id: Number(plan.id), membership_start_date: newStart, membership_end_date: newEnd, membership_status: 'Active' });
+    await updateRow(COLLECTIONS.members, memberId, {
+      plan_id: Number(plan.id),
+      membership_start_date: newStart,
+      membership_end_date: newEnd,
+      membership_status: 'Active',
+    });
+    const paymentId = await insertRow(COLLECTIONS.payments, {
+      member_id: memberId,
+      plan_id: Number(plan.id),
+      amount: Number(plan.price || 0),
+      payment_date: today,
+      payment_method: method,
+      transaction_id: txnId,
+      status: 'Pending',
+      confirmed_by: null,
+      confirmed_at: null,
+      receipt_number: generateReceiptNumber(),
+      notes: 'Membership renewal awaiting payment confirmation',
+      created_at: sqlNow(),
+    });
+    await insertRow(COLLECTIONS.membershipHistory, {
+      member_id: memberId,
+      plan_id: Number(plan.id),
+      start_date: newStart,
+      end_date: newEnd,
+      renewal_date: today,
+      payment_id: paymentId,
+      notes: '',
+      created_at: sqlNow(),
+    });
     await createNotification(Number(member.user_id), 'Membership Renewed', `Your ${plan.name} membership has been renewed and is valid through ${newEnd}.`, 'membership');
-    res.json({ start_date: newStart, end_date: newEnd, status: 'Active' });
+    const payment = await getRow<DbRow>(COLLECTIONS.payments, paymentId);
+    res.json({ start_date: newStart, end_date: newEnd, status: 'Active', payment_status: 'Pending', receipt_number: payment?.receipt_number ?? null });
   } catch (err) {
     console.error('Renew error:', err);
     res.status(500).json({ error: 'Failed to renew membership.' });
@@ -1097,11 +1438,24 @@ app.delete('/api/trainers/:id', requireAuth, requireRole('admin'), async (req, r
       return;
     }
     const userId = Number(existing.user_id);
-    const [members, workouts, diets, sessions, tokens, notifications, trainers] = await Promise.all([
+    const [
+      members, workouts, diets, sessions, tokens, notifications, trainers,
+      payments, fines, exceptions, steamBlocks, steamAppointments,
+    ] = await Promise.all([
       loadRows(COLLECTIONS.members), loadRows(COLLECTIONS.workouts), loadRows(COLLECTIONS.diets),
       loadRows(COLLECTIONS.sessions), loadRows(COLLECTIONS.passwordResetTokens),
       loadRows(COLLECTIONS.notifications), loadRows(COLLECTIONS.trainers),
+      loadRows(COLLECTIONS.payments), loadRows(COLLECTIONS.fines),
+      loadRows(COLLECTIONS.attendanceExceptions), loadRows(COLLECTIONS.steamBlocks),
+      loadRows(COLLECTIONS.steamAppointments),
     ]);
+    if (
+      steamBlocks.some((b) => Number(b.created_by) === userId) ||
+      exceptions.some((x) => Number(x.admin_id) === userId)
+    ) {
+      res.status(409).json({ error: 'This trainer is referenced by attendance exceptions or steam bath blocks. Reassign those records first.' });
+      return;
+    }
     await deleteRow(COLLECTIONS.users, userId);
     await Promise.all([
       deleteRows(COLLECTIONS.trainers, trainers.filter((t) => Number(t.user_id) === userId).map((t) => t.id)),
@@ -1111,6 +1465,9 @@ app.delete('/api/trainers/:id', requireAuth, requireRole('admin'), async (req, r
       deleteRows(COLLECTIONS.passwordResetTokens, tokens.filter((t) => Number(t.user_id) === userId).map((t) => t.id)),
       deleteRows(COLLECTIONS.notifications, notifications.filter((n) => Number(n.user_id) === userId).map((n) => n.id)),
       patchWhere(COLLECTIONS.members, (m) => Number(m.trainer_id) === trainerId, { trainer_id: null }),
+      patchWhere(COLLECTIONS.payments, (p) => Number(p.confirmed_by) === userId, { confirmed_by: null }),
+      patchWhere(COLLECTIONS.fines, (f) => Number(f.issued_by) === userId, { issued_by: null }),
+      patchWhere(COLLECTIONS.steamAppointments, (a) => Number(a.reviewed_by) === userId, { reviewed_by: null }),
     ]);
     res.json({ ok: true });
   } catch (err) {
@@ -1121,13 +1478,15 @@ app.delete('/api/trainers/:id', requireAuth, requireRole('admin'), async (req, r
 
 // -------------------- MEMBERSHIP PLANS --------------------
 
-app.get('/api/plans', requireAuth, async (_req, res) => {
+app.get('/api/plans', requireAuth, async (req: AuthRequest, res) => {
   try {
     const [plans, members] = await Promise.all([loadRows(COLLECTIONS.plans), loadRows(COLLECTIONS.members)]);
-    const items = plans
+    const visiblePlans = req.user!.role === 'admin' ? plans : plans.filter((p) => Number(p.is_active) === 1);
+    const items = visiblePlans
       .sort((a, b) => Number(a.duration_days) - Number(b.duration_days))
       .map((p) => ({
         ...p,
+        description: p.description ?? '',
         active_subscribers: members.filter((m) => Number(m.plan_id) === Number(p.id) && m.membership_status === 'Active').length,
       }));
     res.json({ items });
@@ -1139,7 +1498,7 @@ app.get('/api/plans', requireAuth, async (_req, res) => {
 
 app.post('/api/plans', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const { name, duration_days, price, benefits } = req.body ?? {};
+    const { name, duration_days, price, benefits, description, is_active } = req.body ?? {};
     if (!name || !duration_days || price === undefined) {
       res.status(400).json({ error: 'Plan name, duration days, and price are required.' });
       return;
@@ -1154,7 +1513,8 @@ app.post('/api/plans', requireAuth, requireRole('admin'), async (req, res) => {
       duration_days: Math.max(1, Number(duration_days)),
       price: Math.max(0, Number(price)),
       benefits: String(benefits || '').trim(),
-      is_active: 1,
+      description: String(description || '').trim(),
+      is_active: is_active === 0 ? 0 : 1,
       created_at: sqlNow(),
     });
     res.status(201).json({ id });
@@ -1172,12 +1532,14 @@ app.patch('/api/plans/:id', requireAuth, requireRole('admin'), async (req, res) 
       res.status(404).json({ error: 'Membership plan not found.' });
       return;
     }
-    const { name, duration_days, price, benefits } = req.body ?? {};
+    const { name, duration_days, price, benefits, description, is_active } = req.body ?? {};
     await updateRow(COLLECTIONS.plans, planId, {
       name: name ? String(name).trim() : existing.name,
       duration_days: duration_days ? Math.max(1, Number(duration_days)) : existing.duration_days,
       price: price !== undefined ? Math.max(0, Number(price)) : existing.price,
       benefits: benefits !== undefined ? String(benefits).trim() : existing.benefits,
+      description: description !== undefined ? String(description).trim() : existing.description ?? '',
+      is_active: is_active === undefined ? (existing.is_active === undefined ? 1 : existing.is_active) : is_active ? 1 : 0,
     });
     res.json({ ok: true });
   } catch (err) {
@@ -1189,6 +1551,14 @@ app.patch('/api/plans/:id', requireAuth, requireRole('admin'), async (req, res) 
 app.delete('/api/plans/:id', requireAuth, requireRole('admin'), async (req, res) => {
   try {
     const planId = Number(req.params.id);
+    const [members, history] = await Promise.all([
+      loadRows(COLLECTIONS.members),
+      loadRows(COLLECTIONS.membershipHistory),
+    ]);
+    if (members.some((m) => Number(m.plan_id) === planId) || history.some((h) => Number(h.plan_id) === planId)) {
+      res.status(409).json({ error: 'This plan is assigned to members. Deactivate it instead.' });
+      return;
+    }
     await deleteRow(COLLECTIONS.plans, planId);
     await Promise.all([
       patchWhere(COLLECTIONS.members, (m) => Number(m.plan_id) === planId, { plan_id: null }),
@@ -1328,13 +1698,34 @@ app.patch('/api/payments/:id/confirm', requireAuth, requireRole('admin'), async 
     await updateRow(COLLECTIONS.payments, paymentId, { status: 'Completed', confirmed_by: req.user!.id, confirmed_at: new Date().toISOString() });
 
     if (payment.plan_id) {
-      const plan = await getPlanById(Number(payment.plan_id));
-      if (plan) {
+      const [plan, history] = await Promise.all([
+        getPlanById(Number(payment.plan_id)),
+        loadRows(COLLECTIONS.membershipHistory),
+      ]);
+      const alreadyRecorded = history.some((h) => Number(h.payment_id) === paymentId);
+      if (plan && !alreadyRecorded) {
         const today = todayISO();
-        const baseDate = member.membership_status === 'Active' && member.membership_end_date && String(member.membership_end_date) >= today ? String(member.membership_end_date) : today;
-        const startDate = member.membership_status === 'Active' && member.membership_start_date ? String(member.membership_start_date) : today;
+        const baseDate =
+          member.membership_status === 'Active' && member.membership_end_date && String(member.membership_end_date) >= today
+            ? addDaysISO(String(member.membership_end_date), 1)
+            : today;
         const endDate = addDaysISO(baseDate, Number(plan.duration_days));
-        await updateRow(COLLECTIONS.members, Number(member.id), { plan_id: Number(plan.id), membership_start_date: startDate, membership_end_date: endDate, membership_status: 'Active' });
+        await updateRow(COLLECTIONS.members, Number(member.id), {
+          plan_id: Number(plan.id),
+          membership_start_date: baseDate,
+          membership_end_date: endDate,
+          membership_status: 'Active',
+        });
+        await insertRow(COLLECTIONS.membershipHistory, {
+          member_id: Number(member.id),
+          plan_id: Number(plan.id),
+          start_date: baseDate,
+          end_date: endDate,
+          renewal_date: today,
+          payment_id: paymentId,
+          notes: '',
+          created_at: sqlNow(),
+        });
       }
     }
 
@@ -1385,6 +1776,97 @@ app.get('/api/payments/:id/receipt', requireAuth, requireRole('admin', 'member')
   } catch (err) {
     console.error('Receipt error:', err);
     res.status(500).json({ error: 'Failed to load receipt.' });
+  }
+});
+
+// -------------------- FINES --------------------
+
+app.get('/api/fines', requireAuth, requireRole('admin', 'member'), async (req: AuthRequest, res) => {
+  try {
+    const [fines, members, users] = await Promise.all([
+      loadRows(COLLECTIONS.fines),
+      loadRows(COLLECTIONS.members),
+      loadRows(COLLECTIONS.users),
+    ]);
+    const memberById = new Map(members.map((m) => [Number(m.id), m]));
+    const userById = new Map(users.map((u) => [Number(u.id), u]));
+
+    const items = fines
+      .filter((f) => req.user!.role !== 'member' || Number(f.member_id) === Number(req.user!.member_id ?? -1))
+      .map((f) => {
+        const member = memberById.get(Number(f.member_id));
+        const user = member ? userById.get(Number(member.user_id)) : null;
+        return {
+          ...f,
+          status: f.status ?? 'Pending',
+          member_name: user?.full_name ?? null,
+          member_code: member?.member_code ?? null,
+        };
+      })
+      .sort((a: DbRow, b: DbRow) => String(b.issued_at || '').localeCompare(String(a.issued_at || '')) || Number(b.id) - Number(a.id))
+      .slice(0, 200);
+
+    res.json({ items });
+  } catch (err) {
+    console.error('List fines error:', err);
+    res.status(500).json({ error: 'Failed to load fines.' });
+  }
+});
+
+app.post('/api/fines', requireAuth, requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const memberId = Number(req.body?.member_id);
+    const amount = Number(req.body?.amount);
+    const reason = String(req.body?.reason || '').trim();
+    const member = await getMemberById(memberId);
+    if (!member || !Number.isFinite(amount) || amount <= 0 || reason.length < 3) {
+      res.status(400).json({ error: 'Select a member and provide a positive fine amount and reason.' });
+      return;
+    }
+
+    const fineId = await insertRow(COLLECTIONS.fines, {
+      member_id: memberId,
+      amount,
+      reason,
+      status: 'Pending',
+      issued_by: req.user!.id,
+      issued_at: sqlNow(),
+      paid_at: null,
+    });
+    await createNotification(
+      Number(member.user_id),
+      'Gym Fine Issued',
+      `A fine of $${amount.toFixed(2)} was added: ${reason}`,
+      'general'
+    );
+    res.status(201).json({ id: fineId });
+  } catch (err) {
+    console.error('Create fine error:', err);
+    res.status(500).json({ error: 'Failed to record fine.' });
+  }
+});
+
+app.patch('/api/fines/:id', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const fineId = Number(req.params.id);
+    const status = String(req.body?.status || '');
+    if (!['Paid', 'Waived'].includes(status)) {
+      res.status(400).json({ error: 'Fine status must be Paid or Waived.' });
+      return;
+    }
+    const fine = await getRow<DbRow>(COLLECTIONS.fines, fineId);
+    if (!fine || fine.status !== 'Pending') {
+      res.status(404).json({ error: 'Pending fine not found.' });
+      return;
+    }
+    await updateRow(COLLECTIONS.fines, fineId, {
+      status,
+      ...(status === 'Paid' ? { paid_at: sqlNow() } : {}),
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Update fine error:', err);
+    res.status(500).json({ error: 'Failed to update fine.' });
   }
 });
 
@@ -1739,6 +2221,65 @@ app.delete('/api/diets/:id', requireAuth, requireRole('trainer', 'admin'), async
 
 // -------------------- ATTENDANCE MANAGEMENT --------------------
 
+function timeToMinutes(value: string): number {
+  const match = /^(\d{2}):(\d{2})$/.exec(value);
+  if (!match) return NaN;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  return hour < 24 && minute < 60 ? hour * 60 + minute : NaN;
+}
+
+function validISODate(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function hasActiveMembership(member: DbRow, today = todayISO()): boolean {
+  return (
+    member.membership_status === 'Active' &&
+    !!member.membership_end_date &&
+    String(member.membership_end_date) >= today
+  );
+}
+
+function adminAccessException(
+  req: AuthRequest,
+  flag: 'allow_expired' | 'allow_exception' = 'allow_expired'
+): string | null {
+  if (req.user!.role !== 'admin' || req.body?.[flag] !== true) return null;
+  const reason = String(req.body?.exception_note || '').trim();
+  return reason.length >= 4 ? reason : null;
+}
+
+async function recordAttendanceException(
+  memberId: number,
+  attendanceId: number,
+  adminId: number,
+  reason: string,
+  kind = 'membership_access'
+): Promise<void> {
+  await insertRow(COLLECTIONS.attendanceExceptions, {
+    member_id: memberId,
+    attendance_id: attendanceId,
+    admin_id: adminId,
+    reason,
+    kind,
+    created_at: sqlNow(),
+  });
+}
+
+function attendanceDurationMinutes(record: DbRow, checkOut: string, checkoutDate = todayISO()): number {
+  const started = new Date(`${String(record.date)}T${String(record.check_in_time)}:00`).getTime();
+  const ended = new Date(`${checkoutDate}T${checkOut}:00`).getTime();
+  return Math.max(0, Math.round((ended - started) / 60_000));
+}
+
+async function findMemberByQrToken(token: string): Promise<DbRow | null> {
+  const members = await loadRows(COLLECTIONS.members);
+  return members.find((m) => String(m.qr_token || '') === token) ?? null;
+}
+
 app.get('/api/attendance', requireAuth, async (req: AuthRequest, res) => {
   try {
     const dateFilter = String(req.query.date || '').trim();
@@ -1778,7 +2319,17 @@ app.get('/api/attendance', requireAuth, async (req: AuthRequest, res) => {
         const u = m ? userById.get(Number(m.user_id)) : null;
         const t = m ? trainerById.get(Number(m.trainer_id)) : null;
         const tu = t ? userById.get(Number(t.user_id)) : null;
-        return { ...a, member_name: u?.full_name, member_code: m?.member_code, trainer_name: tu?.full_name };
+        const checkOutDate = a.check_out_date || a.date;
+        return {
+          ...a,
+          member_name: u?.full_name,
+          member_code: m?.member_code,
+          trainer_name: tu?.full_name,
+          duration_minutes:
+            a.check_out_time && a.check_in_time
+              ? attendanceDurationMinutes(a, String(a.check_out_time), String(checkOutDate))
+              : null,
+        };
       })
       .sort((a: DbRow, b: DbRow) => String(b.date).localeCompare(String(a.date)) || String(b.check_in_time).localeCompare(String(a.check_in_time)));
 
@@ -1792,15 +2343,48 @@ app.get('/api/attendance', requireAuth, async (req: AuthRequest, res) => {
       .sort((a, b) => a.date.localeCompare(b.date));
 
     const today = todayISO();
-    let todayRows = attendance.filter((a) => String(a.date) === today);
-    if (req.user!.role === 'trainer') {
-      const assignedIds = members.filter((m) => Number(m.trainer_id) === Number(req.user!.trainer_id ?? -1)).map((m) => Number(m.id));
-      todayRows = todayRows.filter((a) => assignedIds.includes(Number(a.member_id)));
-    } else if (req.user!.role === 'member') {
-      todayRows = todayRows.filter((a) => Number(a.member_id) === Number(req.user!.member_id ?? -1));
+    const scopeMemberIds = members
+      .filter((m) => {
+        if (req.user!.role === 'member') return Number(m.id) === Number(req.user!.member_id ?? -1);
+        if (req.user!.role === 'trainer') return Number(m.trainer_id) === Number(req.user!.trainer_id ?? -1);
+        return true;
+      })
+      .map((m) => Number(m.id));
+    const todayRows = attendance.filter(
+      (a) => String(a.date) === today && scopeMemberIds.includes(Number(a.member_id))
+    );
+    const currentlyInside = attendance.filter(
+      (a) => !a.check_out_time && scopeMemberIds.includes(Number(a.member_id))
+    ).length;
+
+    let absentMembers: DbRow[] = [];
+    if (req.user!.role !== 'member') {
+      const presentToday = new Set(todayRows.map((a) => Number(a.member_id)));
+      absentMembers = members
+        .filter(
+          (m) =>
+            scopeMemberIds.includes(Number(m.id)) &&
+            m.membership_status === 'Active' &&
+            !!m.membership_end_date &&
+            String(m.membership_end_date) >= today &&
+            !presentToday.has(Number(m.id))
+        )
+        .map((m) => {
+          const user = userById.get(Number(m.user_id));
+          return { id: m.id, member_code: m.member_code, full_name: user?.full_name ?? null };
+        })
+        .sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || '')));
     }
 
-    res.json({ items, monthlySummary, todayCount: todayRows.length, month: monthFilter });
+    res.json({
+      items,
+      monthlySummary,
+      todayCount: todayRows.length,
+      totalCheckInsToday: todayRows.length,
+      currentlyInside,
+      absentMembers,
+      month: monthFilter,
+    });
   } catch (err) {
     console.error('List attendance error:', err);
     res.status(500).json({ error: 'Failed to load attendance records.' });
@@ -1819,27 +2403,162 @@ app.post('/api/attendance/check-in', requireAuth, async (req: AuthRequest, res) 
     }
 
     const today = todayISO();
-    const attendance = await loadRows(COLLECTIONS.attendance);
-    const existing = attendance.find((a) => Number(a.member_id) === Number(targetMemberId) && String(a.date) === today);
+    const [member, attendance] = await Promise.all([
+      getMemberById(Number(targetMemberId)),
+      loadRows(COLLECTIONS.attendance),
+    ]);
+    if (!member) {
+      res.status(404).json({ error: 'Member record not found.' });
+      return;
+    }
+    const exceptionReason = adminAccessException(req, 'allow_expired');
+    if (!hasActiveMembership(member, today) && !exceptionReason) {
+      res.status(403).json({ error: 'Membership is expired or inactive. An admin must grant and document an access exception.' });
+      return;
+    }
+
+    const existing = attendance.find(
+      (a) =>
+        Number(a.member_id) === Number(targetMemberId) &&
+        (String(a.date) === today || !a.check_out_time)
+    );
     if (existing) {
       res.status(409).json({
-        error: `Attendance already marked for today (${today}) at ${existing.check_in_time}. Duplicate entries on the same day are not allowed.`,
+        error: `Attendance already marked for ${String(existing.date)} at ${existing.check_in_time}. Duplicate entries on the same day are not allowed.`,
       });
       return;
     }
 
     const checkInTime = nowTimeHHMM();
-    const notes = String(req.body?.notes || '').trim();
-    const row = await insertAttendanceOnce({ member_id: Number(targetMemberId), date: today, check_in_time: checkInTime, check_out_time: null, notes });
+    const notes = exceptionReason ? `Admin access exception: ${exceptionReason}` : String(req.body?.notes || '').trim();
+    const row = await insertAttendanceOnce({
+      member_id: Number(targetMemberId),
+      date: today,
+      check_in_time: checkInTime,
+      check_out_time: null,
+      check_out_date: null,
+      notes,
+    });
     if (!row) {
       res.status(409).json({ error: 'Duplicate attendance entry for today is not permitted.' });
       return;
+    }
+    if (exceptionReason) {
+      await recordAttendanceException(Number(targetMemberId), Number(row.id), req.user!.id, exceptionReason);
     }
 
     res.status(201).json({ id: row.id, date: today, check_in_time: checkInTime });
   } catch (err) {
     console.error('Check-in error:', err);
     res.status(500).json({ error: 'Failed to mark attendance check-in.' });
+  }
+});
+
+app.post('/api/attendance/qr-check-in', requireAuth, requireRole('admin', 'trainer'), async (req: AuthRequest, res) => {
+  try {
+    const token = String(req.body?.qr_token || '').trim();
+    if (!token) {
+      res.status(400).json({ error: 'Scan a member QR code first.' });
+      return;
+    }
+    const member = await findMemberByQrToken(token);
+    if (!member) {
+      res.status(404).json({ error: 'This QR code does not match a member.' });
+      return;
+    }
+    if (req.user!.role === 'trainer' && Number(member.trainer_id) !== Number(req.user!.trainer_id ?? -1)) {
+      res.status(403).json({ error: 'You can only check in members assigned to you.' });
+      return;
+    }
+    const user = await getUserById(Number(member.user_id));
+    const today = todayISO();
+    const exceptionReason = adminAccessException(req, 'allow_expired');
+    if (!hasActiveMembership(member, today) && !exceptionReason) {
+      res.status(403).json({ error: 'Membership is expired or inactive. An admin must grant and document an access exception.' });
+      return;
+    }
+    const attendance = await loadRows(COLLECTIONS.attendance);
+    const existing = attendance.find(
+      (a) =>
+        Number(a.member_id) === Number(member.id) &&
+        (String(a.date) === today || !a.check_out_time)
+    );
+    if (existing) {
+      res.status(409).json({ error: `Attendance is already recorded for ${user?.full_name ?? 'this member'} at ${existing.check_in_time}.` });
+      return;
+    }
+
+    const checkIn = nowTimeHHMM();
+    const notes = exceptionReason ? `Admin access exception: ${exceptionReason}` : 'QR check-in';
+    const row = await insertAttendanceOnce({
+      member_id: Number(member.id),
+      date: today,
+      check_in_time: checkIn,
+      check_out_time: null,
+      check_out_date: null,
+      notes,
+    });
+    if (!row) {
+      res.status(409).json({ error: 'This member already has attendance recorded today.' });
+      return;
+    }
+    if (exceptionReason) {
+      await recordAttendanceException(Number(member.id), Number(row.id), req.user!.id, exceptionReason);
+    }
+    res.status(201).json({
+      id: row.id,
+      member_name: user?.full_name ?? null,
+      member_code: member.member_code,
+      date: today,
+      check_in_time: checkIn,
+      message: `Welcome, ${user?.full_name ?? 'member'}. Check-in successful.`,
+    });
+  } catch (err) {
+    console.error('QR check-in error:', err);
+    res.status(500).json({ error: 'Unable to complete QR check-in.' });
+  }
+});
+
+app.post('/api/attendance/qr-check-out', requireAuth, requireRole('admin', 'trainer'), async (req: AuthRequest, res) => {
+  try {
+    const token = String(req.body?.qr_token || '').trim();
+    const member = await findMemberByQrToken(token);
+    if (!member) {
+      res.status(404).json({ error: 'This QR code does not match a member.' });
+      return;
+    }
+    if (req.user!.role === 'trainer' && Number(member.trainer_id) !== Number(req.user!.trainer_id ?? -1)) {
+      res.status(403).json({ error: 'You can only check out members assigned to you.' });
+      return;
+    }
+    const user = await getUserById(Number(member.user_id));
+    const attendance = await loadRows(COLLECTIONS.attendance);
+    const open = attendance
+      .filter((a) => Number(a.member_id) === Number(member.id) && !a.check_out_time)
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
+    if (!open) {
+      res.status(404).json({ error: 'No check-in was recorded for this member today.' });
+      return;
+    }
+    const today = todayISO();
+    const checkOut = nowTimeHHMM();
+    const updated = await checkoutAttendanceOnce(open.id, { check_out_time: checkOut, check_out_date: today });
+    if (!updated) {
+      res.status(409).json({ error: `${user?.full_name ?? 'This member'} already checked out.` });
+      return;
+    }
+    const duration = attendanceDurationMinutes(updated, checkOut, today);
+    res.json({
+      member_name: user?.full_name ?? null,
+      member_code: member.member_code,
+      date: today,
+      check_out_time: checkOut,
+      duration_minutes: duration,
+      message: `${user?.full_name ?? 'Member'} checked out after ${duration} minutes.`,
+    });
+  } catch (err) {
+    console.error('QR check-out error:', err);
+    res.status(500).json({ error: 'Unable to complete QR check-out.' });
   }
 });
 
@@ -1856,22 +2575,213 @@ app.post('/api/attendance/check-out', requireAuth, async (req: AuthRequest, res)
 
     const today = todayISO();
     const attendance = await loadRows(COLLECTIONS.attendance);
-    const existing = attendance.find((a) => Number(a.member_id) === Number(targetMemberId) && String(a.date) === today);
+    const existing = attendance
+      .filter((a) => Number(a.member_id) === Number(targetMemberId) && !a.check_out_time)
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
     if (!existing) {
-      res.status(404).json({ error: 'No active check-in found for today. Please check in first.' });
-      return;
-    }
-    if (existing.check_out_time) {
-      res.status(400).json({ error: `Already checked out today at ${existing.check_out_time}.` });
+      res.status(404).json({ error: 'No active check-in found. Please check in first.' });
       return;
     }
 
     const checkOutTime = nowTimeHHMM();
-    await updateRow(COLLECTIONS.attendance, existing.id, { check_out_time: checkOutTime });
-    res.json({ date: today, check_out_time: checkOutTime });
+    const updated = await checkoutAttendanceOnce(existing.id, {
+      check_out_time: checkOutTime,
+      check_out_date: today,
+    });
+    if (!updated) {
+      res.status(400).json({ error: 'Check-out was already completed for this session.' });
+      return;
+    }
+    res.json({
+      date: today,
+      check_out_time: checkOutTime,
+      duration_minutes: attendanceDurationMinutes(updated, checkOutTime, today),
+    });
   } catch (err) {
     console.error('Check-out error:', err);
     res.status(500).json({ error: 'Failed to record check-out.' });
+  }
+});
+
+app.post('/api/attendance/scan', requireAuth, requireRole('admin', 'trainer'), async (req: AuthRequest, res) => {
+  const memberCode = String(req.body?.member_code || '').trim().toUpperCase();
+  const qrToken = String(req.body?.qr_token || '').trim();
+  const action = String(req.body?.action || '');
+  if ((!memberCode && !qrToken) || !['check-in', 'check-out'].includes(action)) {
+    res.status(400).json({ error: 'Enter a Gym ID or scan a member QR code, then choose check-in or check-out.' });
+    return;
+  }
+
+  try {
+    const members = await loadRows(COLLECTIONS.members);
+    const member = qrToken
+      ? members.find((m) => String(m.qr_token || '') === qrToken)
+      : members.find((m) => String(m.member_code || '').toUpperCase() === memberCode);
+    if (!member) {
+      res.status(404).json({ error: 'No member matches that Gym ID.' });
+      return;
+    }
+    if (req.user!.role === 'trainer' && Number(member.trainer_id) !== Number(req.user!.trainer_id ?? -1)) {
+      res.status(403).json({ error: 'You can only record attendance for assigned members.' });
+      return;
+    }
+    const user = await getUserById(Number(member.user_id));
+    const today = todayISO();
+    const attendance = await loadRows(COLLECTIONS.attendance);
+
+    if (action === 'check-in') {
+      const exceptionReason = adminAccessException(req, 'allow_exception');
+      if (!hasActiveMembership(member, today) && !exceptionReason) {
+        res.status(403).json({ error: 'Membership is expired or inactive. An admin must grant and document an attendance exception.' });
+        return;
+      }
+      const existing = attendance.find(
+        (a) =>
+          Number(a.member_id) === Number(member.id) &&
+          (String(a.date) === today || !a.check_out_time)
+      );
+      if (existing) {
+        res.status(409).json({ error: `An attendance session is already open or recorded today (${existing.check_in_time}).` });
+        return;
+      }
+      const checkIn = nowTimeHHMM();
+      const notes = exceptionReason ? `Admin access exception: ${exceptionReason}` : 'Gym ID check-in';
+      const row = await insertAttendanceOnce({
+        member_id: Number(member.id),
+        date: today,
+        check_in_time: checkIn,
+        check_out_time: null,
+        check_out_date: null,
+        notes,
+      });
+      if (!row) {
+        res.status(409).json({ error: 'An attendance session is already open or recorded today.' });
+        return;
+      }
+      if (exceptionReason) {
+        await recordAttendanceException(Number(member.id), Number(row.id), req.user!.id, exceptionReason);
+      }
+      res.status(201).json({
+        member_name: user?.full_name ?? null,
+        member_code: member.member_code,
+        date: today,
+        check_in_time: checkIn,
+        message: `${user?.full_name ?? 'Member'} checked in successfully.`,
+      });
+      return;
+    }
+
+    const open = attendance
+      .filter((a) => Number(a.member_id) === Number(member.id) && !a.check_out_time)
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
+    if (!open) {
+      res.status(409).json({ error: 'No open check-in exists for this member.' });
+      return;
+    }
+    const checkOut = nowTimeHHMM();
+    const updated = await checkoutAttendanceOnce(open.id, { check_out_time: checkOut, check_out_date: today });
+    if (!updated) {
+      res.status(409).json({ error: 'This check-in was already completed by another scan.' });
+      return;
+    }
+    const duration = attendanceDurationMinutes(updated, checkOut, today);
+    res.json({
+      member_name: user?.full_name ?? null,
+      member_code: member.member_code,
+      date: today,
+      check_out_time: checkOut,
+      duration_minutes: duration,
+      message: `${user?.full_name ?? 'Member'} checked out after ${duration} minutes.`,
+    });
+  } catch (err) {
+    console.error('Attendance scan error:', err);
+    res.status(500).json({ error: 'Unable to record attendance.' });
+  }
+});
+
+app.patch('/api/attendance/:id/correct', requireAuth, requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const attendanceId = Number(req.params.id);
+    const checkOut = req.body?.check_out_time === '' || req.body?.check_out_time == null
+      ? null
+      : String(req.body.check_out_time);
+    const checkOutDate = checkOut ? String(req.body?.check_out_date || '') : null;
+    const reason = String(req.body?.reason || '').trim();
+    const today = todayISO();
+    if (
+      (checkOut &&
+        (!/^([01]\d|2[0-3]):[0-5]\d$/.test(checkOut) ||
+          !validISODate(checkOutDate) ||
+          String(checkOutDate) > today)) ||
+      reason.length < 4
+    ) {
+      res.status(400).json({ error: 'Provide a valid checkout date/time and a correction reason of at least 4 characters.' });
+      return;
+    }
+
+    const record = await getRow<DbRow>(COLLECTIONS.attendance, attendanceId);
+    if (!record) {
+      res.status(404).json({ error: 'Attendance record not found.' });
+      return;
+    }
+    if (
+      checkOut &&
+      (String(checkOutDate) < String(record.date) ||
+        (checkOutDate === String(record.date) &&
+          timeToMinutes(checkOut) < timeToMinutes(String(record.check_in_time))))
+    ) {
+      res.status(400).json({ error: 'Checkout cannot be earlier than the check-in date and time.' });
+      return;
+    }
+
+    await updateRow(COLLECTIONS.attendance, attendanceId, {
+      check_out_time: checkOut,
+      check_out_date: checkOutDate,
+    });
+    await recordAttendanceException(
+      Number(record.member_id),
+      attendanceId,
+      req.user!.id,
+      `Checkout ${record.check_out_time || 'blank'} → ${checkOut ? `${checkOutDate} ${checkOut}` : 'blank'}: ${reason}`,
+      'attendance_correction'
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Attendance correction error:', err);
+    res.status(500).json({ error: 'Failed to correct attendance record.' });
+  }
+});
+
+app.get('/api/attendance/exceptions', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const memberId = Number(req.query.memberId) || null;
+    const [exceptions, members, users] = await Promise.all([
+      loadRows(COLLECTIONS.attendanceExceptions),
+      loadRows(COLLECTIONS.members),
+      loadRows(COLLECTIONS.users),
+    ]);
+    const memberById = new Map(members.map((m) => [Number(m.id), m]));
+    const userById = new Map(users.map((u) => [Number(u.id), u]));
+
+    const items = exceptions
+      .filter((x) => !memberId || Number(x.member_id) === memberId)
+      .map((x) => {
+        const member = memberById.get(Number(x.member_id));
+        const user = member ? userById.get(Number(member.user_id)) : null;
+        const admin = userById.get(Number(x.admin_id));
+        return {
+          ...x,
+          member_code: member?.member_code ?? null,
+          member_name: user?.full_name ?? null,
+          admin_name: admin?.full_name ?? null,
+        };
+      })
+      .sort((a: DbRow, b: DbRow) => Number(b.id) - Number(a.id))
+      .slice(0, 200);
+    res.json({ items });
+  } catch (err) {
+    console.error('List attendance exceptions error:', err);
+    res.status(500).json({ error: 'Failed to load attendance exceptions.' });
   }
 });
 
@@ -1963,6 +2873,454 @@ app.post('/api/progress', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+// -------------------- STEAM BATH APPOINTMENTS --------------------
+
+const DEFAULT_STEAM_SETTINGS: DbRow = {
+  id: 1,
+  operating_days: '[1,2,3,4,5,6]',
+  opens_at: '06:00',
+  closes_at: '21:00',
+  duration_minutes: 20,
+  buffer_minutes: 10,
+  capacity: 1,
+  cancellation_cutoff_hours: 4,
+  service_description: 'Private steam bath sessions. Please arrive five minutes before your appointment.',
+};
+
+async function getSteamSettings(): Promise<DbRow> {
+  const settings = await getRow<DbRow>(COLLECTIONS.steamSettings, 1);
+  return { ...DEFAULT_STEAM_SETTINGS, ...(settings ?? {}), id: 1 };
+}
+
+async function getSteamSlots(date: string, excludeAppointmentId?: number): Promise<DbRow[]> {
+  const settings = await getSteamSettings();
+  const day = new Date(`${date}T00:00:00Z`).getUTCDay();
+  let days: number[] = [];
+  try {
+    const parsed = JSON.parse(String(settings.operating_days));
+    if (Array.isArray(parsed)) days = parsed.map(Number);
+  } catch {
+    days = [1, 2, 3, 4, 5, 6];
+  }
+  const open = timeToMinutes(String(settings.opens_at));
+  const close = timeToMinutes(String(settings.closes_at));
+  const duration = Number(settings.duration_minutes);
+  const buffer = Number(settings.buffer_minutes);
+  const capacity = Number(settings.capacity);
+  if (!days.includes(day) || !Number.isFinite(open) || !Number.isFinite(close)) return [];
+
+  const [blocks, appointments] = await Promise.all([
+    loadRows(COLLECTIONS.steamBlocks),
+    loadRows(COLLECTIONS.steamAppointments),
+  ]);
+  const dayBlocks = blocks.filter((b) => String(b.block_date) === date);
+  const booked = appointments.filter(
+    (a) =>
+      String(a.confirmed_date) === date &&
+      a.status === 'CONFIRMED' &&
+      (!excludeAppointmentId || Number(a.id) !== Number(excludeAppointmentId))
+  );
+
+  const result: DbRow[] = [];
+  for (let start = open; start + duration <= close; start += 15) {
+    if (date === todayISO() && start <= timeToMinutes(nowTimeHHMM())) continue;
+    const end = start + duration;
+    const blocked = dayBlocks.some((b) => {
+      if (!b.starts_at) return true;
+      const blockStart = timeToMinutes(String(b.starts_at));
+      const blockEnd = timeToMinutes(String(b.ends_at));
+      return start < blockEnd && end > blockStart;
+    });
+    if (blocked) continue;
+
+    let occupied = 0;
+    for (const item of booked) {
+      const other = timeToMinutes(String(item.confirmed_time));
+      if (start < other + duration + buffer && end + buffer > other) occupied += 1;
+    }
+    if (occupied < capacity) {
+      result.push({
+        time: `${String(Math.floor(start / 60)).padStart(2, '0')}:${String(start % 60).padStart(2, '0')}`,
+        available: capacity - occupied,
+        capacity,
+      });
+    }
+  }
+  return result;
+}
+
+async function notifyUser(userId: number, title: string, message: string): Promise<void> {
+  await createNotification(userId, title, message, 'general');
+}
+
+async function activeAdminIds(): Promise<number[]> {
+  const users = await loadRows(COLLECTIONS.users);
+  return users
+    .filter((u) => u.role === 'admin' && Number(u.is_active) === 1)
+    .map((u) => Number(u.id));
+}
+
+app.get('/api/steam-bath/settings', requireAuth, async (req: AuthRequest, res) => {
+  if (req.user!.role === 'trainer') {
+    res.status(403).json({ error: 'Steam bath appointments are available to members and admins.' });
+    return;
+  }
+  try {
+    res.json({ settings: await getSteamSettings() });
+  } catch (err) {
+    console.error('Steam bath settings error:', err);
+    res.status(500).json({ error: 'Failed to load steam bath settings.' });
+  }
+});
+
+app.patch('/api/steam-bath/settings', requireAuth, requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const {
+      operating_days,
+      opens_at,
+      closes_at,
+      duration_minutes,
+      buffer_minutes,
+      capacity,
+      cancellation_cutoff_hours,
+      service_description,
+    } = req.body ?? {};
+    const days = Array.isArray(operating_days) ? operating_days.map(Number) : [];
+    const opening = String(opens_at || '');
+    const closing = String(closes_at || '');
+    const duration = Number(duration_minutes);
+    const buffer = Number(buffer_minutes);
+    const seats = Number(capacity);
+    const cutoff = Number(cancellation_cutoff_hours);
+    if (
+      !days.length ||
+      days.some((d) => !Number.isInteger(d) || d < 0 || d > 6) ||
+      !Number.isInteger(duration) || duration < 5 || duration > 180 ||
+      !Number.isInteger(buffer) || buffer < 0 || buffer > 120 ||
+      !Number.isInteger(seats) || seats < 1 || seats > 100 ||
+      !Number.isInteger(cutoff) || cutoff < 0 || cutoff > 168 ||
+      !Number.isFinite(timeToMinutes(opening)) ||
+      !Number.isFinite(timeToMinutes(closing)) ||
+      timeToMinutes(opening) >= timeToMinutes(closing)
+    ) {
+      res.status(400).json({ error: 'Check operating days, hours, duration, buffer, capacity and cancellation cutoff.' });
+      return;
+    }
+
+    await updateRow(COLLECTIONS.steamSettings, 1, {
+      operating_days: JSON.stringify([...new Set(days)]),
+      opens_at: opening,
+      closes_at: closing,
+      duration_minutes: duration,
+      buffer_minutes: buffer,
+      capacity: seats,
+      cancellation_cutoff_hours: cutoff,
+      service_description: String(service_description || '').trim().slice(0, 1000),
+      updated_at: sqlNow(),
+    });
+    res.json({ settings: await getSteamSettings() });
+  } catch (err) {
+    console.error('Update steam bath settings error:', err);
+    res.status(500).json({ error: 'Failed to update steam bath settings.' });
+  }
+});
+
+app.get('/api/steam-bath/slots', requireAuth, async (req: AuthRequest, res) => {
+  if (req.user!.role === 'trainer') {
+    res.status(403).json({ error: 'Not permitted.' });
+    return;
+  }
+  try {
+    const date = String(req.query.date || '');
+    if (!validISODate(date) || date < todayISO()) {
+      res.status(400).json({ error: 'Choose a valid date from today onward.' });
+      return;
+    }
+    const requestedExcludeId = Number(req.query.excludeId);
+    const excludeId =
+      req.user!.role === 'admin' && Number.isSafeInteger(requestedExcludeId) && requestedExcludeId > 0
+        ? requestedExcludeId
+        : undefined;
+    res.json({ date, slots: await getSteamSlots(date, excludeId), settings: await getSteamSettings() });
+  } catch (err) {
+    console.error('Steam bath slots error:', err);
+    res.status(500).json({ error: 'Failed to load steam bath slots.' });
+  }
+});
+
+app.get('/api/steam-bath/blocks', requireAuth, requireRole('admin'), async (_req, res) => {
+  try {
+    const items = (await loadRows(COLLECTIONS.steamBlocks)).sort(
+      (a: DbRow, b: DbRow) =>
+        String(a.block_date).localeCompare(String(b.block_date)) ||
+        String(a.starts_at || '').localeCompare(String(b.starts_at || ''))
+    );
+    res.json({ items });
+  } catch (err) {
+    console.error('List steam bath blocks error:', err);
+    res.status(500).json({ error: 'Failed to load steam bath blocks.' });
+  }
+});
+
+app.post('/api/steam-bath/blocks', requireAuth, requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const date = String(req.body?.date || '');
+    const start = req.body?.starts_at ? String(req.body.starts_at) : null;
+    const end = req.body?.ends_at ? String(req.body.ends_at) : null;
+    if (
+      !validISODate(date) ||
+      (start &&
+        (!Number.isFinite(timeToMinutes(start)) ||
+          !Number.isFinite(timeToMinutes(end || '')) ||
+          timeToMinutes(start) >= timeToMinutes(end || ''))) ||
+      (!start && end)
+    ) {
+      res.status(400).json({ error: 'Provide a date and either a full-day block or a valid start and end time.' });
+      return;
+    }
+
+    const [settings, appointments] = await Promise.all([
+      getSteamSettings(),
+      loadRows(COLLECTIONS.steamAppointments),
+    ]);
+    const duration = Number(settings.duration_minutes);
+    const overlaps = appointments
+      .filter((a) => String(a.confirmed_date) === date && a.status === 'CONFIRMED')
+      .some((appointment) => {
+        const appointmentStart = timeToMinutes(String(appointment.confirmed_time));
+        const appointmentEnd = appointmentStart + duration;
+        return !start || (timeToMinutes(start) < appointmentEnd && timeToMinutes(end!) > appointmentStart);
+      });
+    if (overlaps) {
+      res.status(409).json({ error: 'This block overlaps a confirmed appointment. Reschedule or cancel it first.' });
+      return;
+    }
+
+    const blockId = await insertRow(COLLECTIONS.steamBlocks, {
+      block_date: date,
+      starts_at: start,
+      ends_at: end,
+      reason: String(req.body?.reason || 'Unavailable').trim().slice(0, 300),
+      created_by: req.user!.id,
+    });
+    res.status(201).json({ id: blockId });
+  } catch (err) {
+    console.error('Create steam bath block error:', err);
+    res.status(500).json({ error: 'Failed to create steam bath block.' });
+  }
+});
+
+app.delete('/api/steam-bath/blocks/:id', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    await deleteRow(COLLECTIONS.steamBlocks, Number(req.params.id));
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete steam bath block error:', err);
+    res.status(500).json({ error: 'Failed to delete steam bath block.' });
+  }
+});
+
+app.get('/api/steam-bath/appointments', requireAuth, async (req: AuthRequest, res) => {
+  if (req.user!.role === 'trainer') {
+    res.status(403).json({ error: 'Not permitted.' });
+    return;
+  }
+  try {
+    const [appointments, members, users] = await Promise.all([
+      loadRows(COLLECTIONS.steamAppointments),
+      loadRows(COLLECTIONS.members),
+      loadRows(COLLECTIONS.users),
+    ]);
+    const memberById = new Map(members.map((m) => [Number(m.id), m]));
+    const userById = new Map(users.map((u) => [Number(u.id), u]));
+    const items = appointments
+      .filter((a) => req.user!.role === 'admin' || Number(a.member_id) === Number(req.user!.member_id ?? -1))
+      .map((a) => {
+        const member = memberById.get(Number(a.member_id));
+        const user = member ? userById.get(Number(member.user_id)) : null;
+        return {
+          ...a,
+          member_code: member?.member_code ?? null,
+          member_name: user?.full_name ?? null,
+          member_phone: user?.phone ?? null,
+        };
+      })
+      .sort(
+        (a: DbRow, b: DbRow) =>
+          Number(a.status === 'PENDING') === Number(b.status === 'PENDING')
+            ? String(b.created_at || '').localeCompare(String(a.created_at || ''))
+            : a.status === 'PENDING'
+              ? -1
+              : 1
+      );
+    res.json({ items });
+  } catch (err) {
+    console.error('List steam bath appointments error:', err);
+    res.status(500).json({ error: 'Failed to load steam bath appointments.' });
+  }
+});
+
+app.post('/api/steam-bath/appointments', requireAuth, requireRole('member'), async (req: AuthRequest, res) => {
+  try {
+    const date = String(req.body?.requested_date || '');
+    const time = String(req.body?.preferred_time || '');
+    const memberId = Number(req.user!.member_id);
+    if (!memberId || !validISODate(date) || date < todayISO()) {
+      res.status(400).json({ error: 'Choose a currently available date and time slot.' });
+      return;
+    }
+    const slots = await getSteamSlots(date);
+    if (!slots.some((slot) => slot.time === time)) {
+      res.status(409).json({ error: 'That time is no longer available. Please choose another slot.' });
+      return;
+    }
+    const [member, adminIds] = await Promise.all([
+      getMemberById(memberId),
+      activeAdminIds(),
+    ]);
+    if (!member) {
+      res.status(404).json({ error: 'Member profile not found.' });
+      return;
+    }
+    const appointmentId = await insertRow(COLLECTIONS.steamAppointments, {
+      member_id: memberId,
+      requested_date: date,
+      preferred_time: time,
+      notes: String(req.body?.notes || '').trim().slice(0, 1000),
+      status: 'PENDING',
+      confirmed_date: null,
+      confirmed_time: null,
+      admin_remarks: '',
+      reviewed_by: null,
+      created_at: sqlNow(),
+      updated_at: sqlNow(),
+    });
+    for (const adminId of adminIds) {
+      await notifyUser(
+        adminId,
+        'New steam bath request',
+        `${req.user!.full_name ?? 'A member'} (${member.member_code}) requested ${date} at ${time}.`
+      );
+    }
+    await notifyUser(
+      req.user!.id,
+      'Steam bath request received',
+      `Your request for ${date} at ${time} is pending admin approval.`
+    );
+    res.status(201).json({ id: appointmentId, status: 'PENDING' });
+  } catch (err) {
+    console.error('Create steam bath appointment error:', err);
+    res.status(500).json({ error: 'Failed to request steam bath appointment.' });
+  }
+});
+
+app.patch('/api/steam-bath/appointments/:id', requireAuth, requireRole('admin'), async (req: AuthRequest, res) => {
+  try {
+    const appointmentId = Number(req.params.id);
+    const status = String(req.body?.status || '');
+    const [appointment, members] = await Promise.all([
+      getRow<DbRow>(COLLECTIONS.steamAppointments, appointmentId),
+      loadRows(COLLECTIONS.members),
+    ]);
+    if (!appointment) {
+      res.status(404).json({ error: 'Appointment not found.' });
+      return;
+    }
+    if (!['CONFIRMED', 'REJECTED', 'CANCELLED', 'COMPLETED'].includes(status)) {
+      res.status(400).json({ error: 'Choose a valid appointment action.' });
+      return;
+    }
+    if (
+      !['PENDING', 'CONFIRMED'].includes(String(appointment.status)) ||
+      (status === 'REJECTED' && appointment.status !== 'PENDING') ||
+      (status === 'COMPLETED' && appointment.status !== 'CONFIRMED')
+    ) {
+      res.status(409).json({ error: `An appointment in ${String(appointment.status).toLowerCase()} status cannot be changed to ${status.toLowerCase()}.` });
+      return;
+    }
+
+    const member = members.find((m) => Number(m.id) === Number(appointment.member_id));
+    const memberUser = member ? await getUserById(Number(member.user_id)) : null;
+    const remarks = String(req.body?.admin_remarks || '').trim().slice(0, 1000);
+    let confirmedDate = appointment.confirmed_date ? String(appointment.confirmed_date) : null;
+    let confirmedTime = appointment.confirmed_time ? String(appointment.confirmed_time) : null;
+
+    if (status === 'CONFIRMED') {
+      confirmedDate = String(req.body?.confirmed_date || appointment.requested_date);
+      confirmedTime = String(req.body?.confirmed_time || appointment.preferred_time);
+      if (
+        !validISODate(confirmedDate) ||
+        confirmedDate < todayISO() ||
+        !(await getSteamSlots(confirmedDate, appointmentId)).some((slot) => slot.time === confirmedTime)
+      ) {
+        res.status(409).json({ error: 'That time is no longer available. Select another available slot.' });
+        return;
+      }
+    }
+
+    await updateRow(COLLECTIONS.steamAppointments, appointmentId, {
+      status,
+      confirmed_date: confirmedDate,
+      confirmed_time: confirmedTime,
+      admin_remarks: remarks,
+      reviewed_by: req.user!.id,
+      updated_at: sqlNow(),
+    });
+
+    const settings = await getSteamSettings();
+    const message =
+      status === 'CONFIRMED'
+        ? `Your ${settings.duration_minutes}-minute steam bath appointment is confirmed for ${confirmedDate} at ${confirmedTime}. Please arrive five minutes early.`
+        : `Your steam bath appointment request is ${status.toLowerCase()}.${remarks ? ` Admin note: ${remarks}` : ''}`;
+    if (memberUser) {
+      await notifyUser(Number(memberUser.id), `Steam bath appointment ${status.toLowerCase()}`, message);
+    }
+    res.json({ ok: true, status, confirmed_date: confirmedDate, confirmed_time: confirmedTime });
+  } catch (err) {
+    console.error('Update steam bath appointment error:', err);
+    res.status(500).json({ error: 'Failed to update steam bath appointment.' });
+  }
+});
+
+app.post('/api/steam-bath/appointments/:id/cancel', requireAuth, requireRole('member'), async (req: AuthRequest, res) => {
+  try {
+    const appointmentId = Number(req.params.id);
+    const memberId = Number(req.user!.member_id);
+    const appointment = await getRow<DbRow>(COLLECTIONS.steamAppointments, appointmentId);
+    if (!appointment || Number(appointment.member_id) !== memberId) {
+      res.status(404).json({ error: 'Appointment not found.' });
+      return;
+    }
+    if (!['PENDING', 'CONFIRMED'].includes(String(appointment.status))) {
+      res.status(409).json({ error: 'This appointment can no longer be cancelled.' });
+      return;
+    }
+    if (appointment.status === 'CONFIRMED' && appointment.confirmed_date && appointment.confirmed_time) {
+      const appointmentAt = new Date(`${String(appointment.confirmed_date)}T${String(appointment.confirmed_time)}:00`).getTime();
+      const settings = await getSteamSettings();
+      if ((appointmentAt - Date.now()) / 3_600_000 < Number(settings.cancellation_cutoff_hours)) {
+        res.status(409).json({ error: `Cancel at least ${settings.cancellation_cutoff_hours} hours before the appointment.` });
+        return;
+      }
+    }
+    await updateRow(COLLECTIONS.steamAppointments, appointmentId, {
+      status: 'CANCELLED',
+      updated_at: sqlNow(),
+    });
+    for (const adminId of await activeAdminIds()) {
+      await notifyUser(
+        adminId,
+        'Steam bath appointment cancelled',
+        `${req.user!.full_name ?? 'A member'} cancelled appointment #${appointmentId}.`
+      );
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Cancel steam bath appointment error:', err);
+    res.status(500).json({ error: 'Failed to cancel steam bath appointment.' });
+  }
+});
+
 // -------------------- NOTIFICATIONS --------------------
 
 app.get('/api/notifications', requireAuth, async (req: AuthRequest, res) => {
@@ -2030,6 +3388,14 @@ async function startServer() {
   }
 
   await purgeExpiredSessions();
+  await syncMembershipStatusesAndNotify();
+
+  const membershipReminder = setInterval(() => {
+    syncMembershipStatusesAndNotify().catch((err) =>
+      console.error('Scheduled membership reminders failed:', err)
+    );
+  }, 60 * 60 * 1000);
+  membershipReminder.unref();
 
   if (!isProd) {
     const vite = await createViteServer({

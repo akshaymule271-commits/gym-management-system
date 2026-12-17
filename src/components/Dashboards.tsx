@@ -15,6 +15,118 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (tab: string) => vo
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [period, setPeriod] = useState('this_month');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError('');
+    const params = new URLSearchParams({ period });
+    if (period === 'custom') {
+      if (!startDate || !endDate) {
+        setLoading(false);
+        setError('Choose both dates to load a custom report.');
+        return () => { active = false; };
+      }
+      params.set('startDate', startDate);
+      params.set('endDate', endDate);
+    }
+    const loadDashboard = () => {
+      apiFetch(`/api/dashboard/admin?${params.toString()}`)
+        .then((result) => { if (active) { setData(result); setError(''); } })
+        .catch((err) => { if (active) setError(err.message || 'Failed to load dashboard.'); })
+        .finally(() => { if (active) setLoading(false); });
+    };
+    loadDashboard();
+    const refreshTimer = window.setInterval(loadDashboard, 60_000);
+    return () => { active = false; window.clearInterval(refreshTimer); };
+  }, [period, startDate, endDate]);
+
+  if (loading && !data) return <div className="py-12 text-center text-sm text-slate-500">Loading Admin Console...</div>;
+  if (error && !data) return <div className="rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700">{error}</div>;
+  if (!data) return null;
+
+  const kpis = data.kpis;
+  const charts = data.charts;
+  const money = (value: number) => `$${Number(value || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+  const cards = [
+    ['Total Members', kpis.totalMembers, 'All registered members'],
+    ['Active Members', kpis.activeMembers, 'Current memberships'],
+    ['Expired Members', kpis.expiredMembers, 'Memberships past expiry'],
+    ['Upcoming Expiry', kpis.upcomingExpiryMembers, 'Expiring in 7 days'],
+    ["Today's Attendance", kpis.todayAttendance, 'Check-ins today'],
+    ['Regular Attendance', kpis.regularAttendanceMembers, '12+ visits in 30 days'],
+    ['Inactive Members', kpis.inactiveMembers, 'No visit in 30 days'],
+    ['Total Trainers', kpis.totalTrainers, 'Trainer roster'],
+    ['New Registrations', kpis.newRegistrations, `${data.filters.start} to ${data.filters.end}`],
+    ['Monthly Revenue', money(kpis.monthlyRevenue), 'Confirmed in selected period'],
+    ['Pending Payments', `${kpis.pendingPaymentsCount} · ${money(kpis.pendingPaymentsAmount)}`, 'Awaiting confirmation'],
+    ['Total Fine Amount', money(kpis.totalFineAmount), 'Fines issued'],
+  ];
+  const chartCards = [
+    ['Monthly Revenue', charts.monthlyRevenue, ' $', '#2563EB'],
+    ['New Registrations', charts.monthlyRegistrations, ' members', '#0F766E'],
+    ['Daily Attendance', charts.dailyAttendance, ' visits', '#7C3AED'],
+    ['Monthly Attendance Trends', charts.monthlyAttendance, ' visits', '#0891B2'],
+    ['Active vs Expired Members', charts.memberStatusDistribution, ' members', '#16A34A'],
+    ['Membership Plan Distribution', charts.planDistribution, ' members', '#D97706'],
+    ['Trainer Performance (Completed Workouts)', charts.trainerPerformance, ' workouts', '#DB2777'],
+    ['Payment Status', charts.paymentStatus, ' payments', '#475569'],
+  ] as Array<[string, Array<{ label: string; value: number }>, string, string]>;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+        <div>
+          <h2 className="font-display text-xl font-bold text-slate-900">Gym Analytics</h2>
+          <p className="text-sm text-slate-500">Live membership, attendance, revenue, and trainer statistics from your gym records.</p>
+        </div>
+        <div className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-white p-3">
+          <label className="text-xs font-medium text-slate-600">Date range
+            <select value={period} onChange={(e) => setPeriod(e.target.value)} className="mt-1 block rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800">
+              <option value="today">Today</option><option value="this_week">This Week</option><option value="this_month">This Month</option><option value="last_month">Last Month</option><option value="quarterly">Quarterly</option><option value="yearly">Yearly</option><option value="custom">Custom Range</option>
+            </select>
+          </label>
+          {period === 'custom' && <>
+            <label className="text-xs font-medium text-slate-600">From<input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="mt-1 block rounded-md border border-slate-300 px-2 py-2 text-sm" /></label>
+            <label className="text-xs font-medium text-slate-600">To<input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="mt-1 block rounded-md border border-slate-300 px-2 py-2 text-sm" /></label>
+          </>}
+        </div>
+      </div>
+      {error && <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>}
+      <section className="grid grid-cols-2 gap-3 xl:grid-cols-4" aria-label="Gym key performance indicators">
+        {cards.map(([label, value, caption]) => <div key={String(label)} className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="text-xs font-medium text-slate-500">{label}</div>
+          <div className="mt-1 break-words font-mono-tabular text-xl font-bold text-slate-900">{value}</div>
+          <div className="mt-1 text-xs text-slate-500">{caption}</div>
+        </div>)}
+      </section>
+      <section className="grid grid-cols-1 gap-4 lg:grid-cols-2" aria-label="Gym analytics charts">
+        {chartCards.map(([title, points, unit, color]) => <article key={title} className="rounded-lg border border-slate-200 bg-white p-5">
+          <h3 className="mb-3 text-sm font-semibold text-slate-900">{title}</h3>
+          <SimpleBarChart data={points || []} unit={unit} barColor={color} emptyText="No records for this date range." />
+        </article>)}
+      </section>
+      <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <div className="rounded-lg border border-slate-200 bg-white p-5">
+          <div className="mb-3 flex items-center justify-between"><h3 className="text-sm font-semibold text-slate-900">Upcoming Membership Expirations</h3><button type="button" onClick={() => onNavigate('members')} className="text-xs font-medium text-blue-700 hover:underline">Manage Members</button></div>
+          <div className="divide-y divide-slate-100">{data.upcomingExpirations.length ? data.upcomingExpirations.map((member: any) => <div key={member.id} className="flex justify-between gap-3 py-2 text-sm"><span>{member.full_name} <span className="text-xs text-slate-500">{member.member_code}</span></span><span className="text-amber-700">{member.membership_end_date}</span></div>) : <div className="py-5 text-sm text-slate-500">No memberships expire in the next 7 days.</div>}</div>
+        </div>
+        <div className="rounded-lg border border-slate-200 bg-white p-5">
+          <div className="mb-3 flex items-center justify-between"><h3 className="text-sm font-semibold text-slate-900">Recent Payments</h3><button type="button" onClick={() => onNavigate('payments')} className="text-xs font-medium text-blue-700 hover:underline">Open Payments</button></div>
+          <div className="divide-y divide-slate-100">{data.recentPayments.map((payment: any) => <div key={payment.id} className="flex justify-between gap-3 py-2 text-sm"><span>{payment.member_name}<span className="block text-xs text-slate-500">{payment.receipt_number} · {payment.payment_date}</span></span><span className="font-medium">{money(payment.amount)} <StatusText status={payment.status} /></span></div>)}</div>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function AdminDashboardLegacy({ onNavigate }: { onNavigate: (tab: string) => void }) {
+  const [data, setData] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     apiFetch('/api/dashboard/admin')
@@ -66,6 +178,11 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (tab: string) => vo
           <div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.totalTrainers}</div>
           <div className="mt-1 text-xs text-slate-600">Active trainers</div>
         </div>
+        <div className="rounded-lg border border-slate-200 bg-white p-4"><div className="text-xs text-slate-500">Currently Inside</div><div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.currentlyInside}</div><div className="mt-1 text-xs text-slate-600">Open attendance sessions</div></div>
+        <div className="rounded-lg border border-slate-200 bg-white p-4"><div className="text-xs text-slate-500">Regular Attendance</div><div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.regularAttendanceMembers}</div><div className="mt-1 text-xs text-slate-600">12+ days in last 30</div></div>
+        <div className="rounded-lg border border-slate-200 bg-white p-4"><div className="text-xs text-slate-500">Absent 7+ Days</div><div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.absent7Days}</div><div className="mt-1 text-xs text-slate-600">Active memberships</div></div>
+        <div className="rounded-lg border border-slate-200 bg-white p-4"><div className="text-xs text-slate-500">Absent 15+ Days</div><div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.absent15Days}</div><div className="mt-1 text-xs text-slate-600">Active memberships</div></div>
+        <div className="rounded-lg border border-slate-200 bg-white p-4"><div className="text-xs text-slate-500">Inactive 30+ Days</div><div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.absent30Days}</div><div className="mt-1 text-xs text-slate-600">No recorded visits</div></div>
       </div>
 
       {/* Charts Row */}
@@ -386,6 +503,7 @@ export function MemberDashboard({ onNavigate }: { onNavigate: (tab: string) => v
     workouts: WorkoutPlan[];
     diets: DietPlan[];
     attendance: AttendanceRecord[];
+    attendanceStats: { total_days: number; month_days: number; present_today: number };
     progress: FitnessProgressRecord[];
     notifications: NotificationItem[];
   } | null>(null);
@@ -423,7 +541,7 @@ export function MemberDashboard({ onNavigate }: { onNavigate: (tab: string) => v
       </div>
 
       {/* Summary Grid */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
         <div className="rounded-lg border border-slate-200 bg-white p-4">
           <div className="text-xs text-slate-500">Current Plan</div>
           <div className="mt-1 font-display text-lg font-bold text-slate-900">
@@ -458,6 +576,11 @@ export function MemberDashboard({ onNavigate }: { onNavigate: (tab: string) => v
             {latestProgress ? `BMI ${latestProgress.bmi}` : 'No measurement yet'}
           </div>
         </div>
+        <button type="button" onClick={() => onNavigate('attendance')} className="rounded-lg border border-slate-200 bg-white p-4 text-left hover:border-blue-300">
+          <div className="text-xs text-slate-500">Attendance</div>
+          <div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{data.attendanceStats?.total_days || 0}</div>
+          <div className="mt-1 text-xs text-slate-500">Total days · {data.attendanceStats?.month_days || 0} this month · {data.attendanceStats?.present_today ? 'Present today' : 'Not checked in today'}</div>
+        </button>
       </div>
 
       {/* Progress Charts */}

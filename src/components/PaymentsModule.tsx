@@ -5,6 +5,54 @@ import type { MemberRecord, MembershipPlan, PaymentRecord, UserRole } from '../t
 import { StatusText } from './StatusText';
 import { ReceiptModal } from './ReceiptModal';
 
+interface FineRecord {
+  id: number;
+  member_id: number;
+  member_name: string;
+  member_code: string;
+  amount: number;
+  reason: string;
+  status: 'Pending' | 'Paid' | 'Waived';
+  issued_at: string;
+}
+
+function FinesManager({ role, members }: { role: UserRole; members: MemberRecord[] }) {
+  const [fines, setFines] = useState<FineRecord[]>([]);
+  const [memberId, setMemberId] = useState('');
+  const [amount, setAmount] = useState('');
+  const [reason, setReason] = useState('');
+  const [error, setError] = useState('');
+  const load = useCallback(async () => {
+    try { const response = await apiFetch<{ items: FineRecord[] }>('/api/fines'); setFines(response.items); }
+    catch (err: any) { setError(err.message || 'Unable to load fines.'); }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const createFine = async (event: React.FormEvent) => {
+    event.preventDefault(); setError('');
+    try {
+      await apiFetch('/api/fines', { method: 'POST', body: JSON.stringify({ member_id: Number(memberId), amount: Number(amount), reason }) });
+      setAmount(''); setReason(''); await load();
+    } catch (err: any) { setError(err.message || 'Unable to record fine.'); }
+  };
+  const updateFine = async (fine: FineRecord, status: 'Paid' | 'Waived') => {
+    try { await apiFetch(`/api/fines/${fine.id}`, { method: 'PATCH', body: JSON.stringify({ status }) }); await load(); }
+    catch (err: any) { setError(err.message || 'Unable to update fine.'); }
+  };
+
+  return <section className="rounded-lg border border-slate-200 bg-white p-5">
+    <div className="mb-4"><h3 className="text-base font-semibold text-slate-900">Member Fines</h3><p className="text-xs text-slate-500">Record, collect, or waive attendance and policy fines.</p></div>
+    {error && <div className="mb-3 rounded border border-red-200 bg-red-50 p-2 text-xs text-red-700">{error}</div>}
+    {role === 'admin' && <form onSubmit={createFine} className="mb-4 grid grid-cols-1 gap-2 rounded-md bg-slate-50 p-3 md:grid-cols-[1.5fr_1fr_2fr_auto]">
+      <select required value={memberId} onChange={(e) => setMemberId(e.target.value)} className="rounded border border-slate-300 bg-white px-3 py-2 text-sm"><option value="">Select member</option>{members.map((member) => <option key={member.id} value={member.id}>{member.full_name} · {member.member_code}</option>)}</select>
+      <input required min="0.01" step="0.01" type="number" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="Amount" className="rounded border border-slate-300 px-3 py-2 text-sm" />
+      <input required minLength={3} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Reason for fine" className="rounded border border-slate-300 px-3 py-2 text-sm" />
+      <button className="rounded bg-slate-900 px-4 py-2 text-sm font-medium text-white">Add Fine</button>
+    </form>}
+    <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead className="text-xs text-slate-500"><tr><th className="py-2">Member</th><th>Reason</th><th>Amount</th><th>Status</th>{role === 'admin' && <th>Actions</th>}</tr></thead><tbody className="divide-y divide-slate-100">{fines.length ? fines.map((fine) => <tr key={fine.id}><td className="py-2">{fine.member_name}<span className="block text-xs text-slate-500">{fine.member_code}</span></td><td>{fine.reason}</td><td>${Number(fine.amount).toFixed(2)}</td><td><StatusText status={fine.status} /></td>{role === 'admin' && <td className="space-x-2">{fine.status === 'Pending' && <><button type="button" onClick={() => updateFine(fine, 'Paid')} className="text-xs font-medium text-emerald-700 hover:underline">Mark Paid</button><button type="button" onClick={() => updateFine(fine, 'Waived')} className="text-xs font-medium text-slate-600 hover:underline">Waive</button></>}</td>}</tr>) : <tr><td colSpan={role === 'admin' ? 5 : 4} className="py-6 text-center text-slate-500">No fines recorded.</td></tr>}</tbody></table></div>
+  </section>;
+}
+
 export function PaymentsModule({ role }: { role: UserRole }) {
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [summary, setSummary] = useState({ total_completed: 0, total_pending: 0 });
@@ -473,6 +521,7 @@ export function PaymentsModule({ role }: { role: UserRole }) {
       {receiptPaymentId !== null && (
         <ReceiptModal paymentId={receiptPaymentId} onClose={() => setReceiptPaymentId(null)} />
       )}
+      <FinesManager role={role} members={members} />
     </div>
   );
 }

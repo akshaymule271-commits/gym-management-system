@@ -3,12 +3,14 @@ import { COLLECTIONS } from './firebase.ts';
 import {
   countRows,
   deleteWhere,
+  getRow,
   insertRow,
   loadRows,
   patchWhere,
   setAttendanceLock,
+  setRowWithId,
   sqlNow,
-  utcDate,
+  updateRow,
 } from './store.ts';
 
 export type DbRow = Record<string, any>;
@@ -16,10 +18,26 @@ export type DbRow = Record<string, any>;
 /**
  * Firestore-backed data layer.
  *
- * This replaces the previous local SQLite database. The rest of the server
- * keeps the same API contracts and business rules; only persistence changes.
- * All Firestore access happens here/on the server via Firebase Admin SDK.
+ * The original SQLite persistence was replaced by this Firestore layer, while
+ * keeping the existing API contracts and business rules. All access is
+ * server-side through the Firebase Admin SDK. The additional collections from
+ * the main branch (QR tokens, membership history, fines, attendance
+ * exceptions, and steam-bath bookings) are represented as Firestore
+ * collections here.
  */
+
+const STEAM_SETTINGS_DEFAULTS = {
+  id: 1,
+  operating_days: '[1,2,3,4,5,6]',
+  opens_at: '06:00',
+  closes_at: '21:00',
+  duration_minutes: 20,
+  buffer_minutes: 10,
+  capacity: 1,
+  cancellation_cutoff_hours: 4,
+  service_description:
+    'Private steam bath sessions. Please arrive five minutes before your appointment.',
+};
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -63,21 +81,74 @@ export async function purgeExpiredSessions(): Promise<void> {
   await deleteWhere(COLLECTIONS.sessions, (s) => String(s.expires_at) < now);
 }
 
+async function backfillMembershipHistory(): Promise<void> {
+  const [members, history] = await Promise.all([
+    loadRows(COLLECTIONS.members),
+    loadRows(COLLECTIONS.membershipHistory),
+  ]);
+  const seen = new Set(history.map((h) => Number(h.member_id)));
+  for (const m of members) {
+    if (!m.plan_id || !m.membership_start_date || !m.membership_end_date) continue;
+    if (seen.has(Number(m.id))) continue;
+    await insertRow(COLLECTIONS.membershipHistory, {
+      member_id: Number(m.id),
+      plan_id: Number(m.plan_id),
+      start_date: String(m.membership_start_date),
+      end_date: String(m.membership_end_date),
+      renewal_date: String(m.membership_start_date),
+      payment_id: null,
+      notes: '',
+      created_at: sqlNow(),
+    });
+    seen.add(Number(m.id));
+  }
+}
+
 export async function initSchema(): Promise<void> {
-  // Firestore is schemaless; collections are created when documents are written.
-  // This hook exists so server startup code remains explicit.
+  // Firestore is schemaless; this hook seeds only the singleton configuration
+  // document that the main branch created with `INSERT OR IGNORE` in SQLite,
+  // and ports its QR-token and membership-history backfills. It never creates
+  // demo accounts.
+  const settings = await getRow(COLLECTIONS.steamSettings, 1);
+  if (!settings) {
+    await setRowWithId(COLLECTIONS.steamSettings, 1, {
+      ...STEAM_SETTINGS_DEFAULTS,
+      created_at: sqlNow(),
+    });
+  }
+
+  for (const member of await loadRows(COLLECTIONS.members)) {
+    if (!member.qr_token) {
+      await updateRow(COLLECTIONS.members, member.id, { qr_token: crypto.randomUUID() });
+    }
+  }
+
+  await backfillMembershipHistory();
+}
+
+function daysBetween(fromDate: string, toDate: string): number {
+  const from = new Date(`${fromDate}T00:00:00Z`).getTime();
+  const to = new Date(`${toDate}T00:00:00Z`).getTime();
+  return Math.round((to - from) / 86_400_000);
 }
 
 export async function syncMembershipStatusesAndNotify(): Promise<void> {
   const today = todayISO();
-  const in7Days = addDaysISO(today, 7);
 
-  const members = await loadRows(COLLECTIONS.members);
-  const plans = await loadRows(COLLECTIONS.plans);
-  const notifications = await loadRows(COLLECTIONS.notifications);
+  const [members, plans, notifications, reminderLogs, users] = await Promise.all([
+    loadRows(COLLECTIONS.members),
+    loadRows(COLLECTIONS.plans),
+    loadRows(COLLECTIONS.notifications),
+    loadRows(COLLECTIONS.reminderLogs),
+    loadRows(COLLECTIONS.users),
+  ]);
+
   const planNameById = new Map(plans.map((p) => [Number(p.id), String(p.name)]));
+  const adminIds = users
+    .filter((u) => u.role === 'admin' && Number(u.is_active) === 1)
+    .map((u) => Number(u.id));
 
-  // Mark Active memberships whose end_date < today as Expired.
+  // Mark Active memberships whose end_date < today as Expired, and notify once.
   const expiredMembers = members.filter(
     (m) =>
       m.membership_status === 'Active' &&
@@ -89,64 +160,73 @@ export async function syncMembershipStatusesAndNotify(): Promise<void> {
     await patchWhere(COLLECTIONS.members, (row) => Number(row.id) === Number(m.id), {
       membership_status: 'Expired',
     });
-    const title = 'Membership Expired';
-    const exists = notifications.find(
-      (n) =>
-        Number(n.user_id) === Number(m.user_id) &&
-        String(n.title) === title &&
-        String(n.created_at || '').slice(0, 10) === utcDate()
+    const message = `Your gym membership expired on ${m.membership_end_date}. Please renew to continue access.`;
+    const exists = notifications.some(
+      (n) => Number(n.user_id) === Number(m.user_id) && String(n.message) === message
     );
     if (!exists) {
       await insertRow(COLLECTIONS.notifications, {
         user_id: Number(m.user_id),
-        title,
-        message: `Your gym membership expired on ${m.membership_end_date}. Please contact the front desk or renew your plan to continue access.`,
+        title: 'Membership Expired',
+        message,
         category: 'membership',
         is_read: 0,
         created_at: sqlNow(),
       });
-      notifications.push({
-        user_id: Number(m.user_id),
-        title,
-        created_at: sqlNow(),
-      });
+      notifications.push({ user_id: Number(m.user_id), message });
     }
   }
 
-  // Notify members whose membership expires within the next 7 days.
-  const expiringSoon = members.filter(
-    (m) =>
-      m.membership_status === 'Active' &&
-      m.membership_end_date &&
-      String(m.membership_end_date) >= today &&
-      String(m.membership_end_date) <= in7Days
-  );
+  // Exact 7/3/1/0-day reminders with a one-per-milestone log, matching main.
+  for (const m of members) {
+    if (m.membership_status !== 'Active' || !m.membership_end_date) continue;
+    const endDate = String(m.membership_end_date);
+    const daysLeft = daysBetween(today, endDate);
+    if (![7, 3, 1, 0].includes(daysLeft)) continue;
 
-  for (const m of expiringSoon) {
-    const title = 'Membership Expiring Soon';
-    const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-    const exists = notifications.find(
-      (n) =>
-        Number(n.user_id) === Number(m.user_id) &&
-        String(n.title) === title &&
-        new Date(String(n.created_at || '').replace(' ', 'T') + 'Z').toISOString() >= cutoff
+    const alreadyLogged = reminderLogs.some(
+      (log) =>
+        Number(log.member_id) === Number(m.id) &&
+        String(log.membership_end_date) === endDate &&
+        Number(log.days_before) === daysLeft
     );
-    if (!exists) {
-      const planName = m.plan_id ? planNameById.get(Number(m.plan_id)) : null;
+    if (alreadyLogged) continue;
+
+    const label = daysLeft === 0 ? 'today' : `in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`;
+    const title = daysLeft === 0 ? 'Membership Expires Today' : `Membership Expires in ${daysLeft} Days`;
+    const fullName = String(
+      users.find((u) => Number(u.id) === Number(m.user_id))?.full_name || 'Member'
+    );
+    const planName = m.plan_id ? planNameById.get(Number(m.plan_id)) : null;
+    const message = `Your ${planName ?? 'gym'} membership expires ${label} (${endDate}). Please renew to avoid an interruption.`;
+
+    await insertRow(COLLECTIONS.reminderLogs, {
+      member_id: Number(m.id),
+      membership_end_date: endDate,
+      days_before: daysLeft,
+      created_at: sqlNow(),
+    });
+    reminderLogs.push({ member_id: Number(m.id), membership_end_date: endDate, days_before: daysLeft });
+
+    await insertRow(COLLECTIONS.notifications, {
+      user_id: Number(m.user_id),
+      title,
+      message,
+      category: 'membership',
+      is_read: 0,
+      created_at: sqlNow(),
+    });
+    for (const adminId of adminIds) {
       await insertRow(COLLECTIONS.notifications, {
-        user_id: Number(m.user_id),
-        title,
-        message: `Your ${planName ?? 'gym'} membership expires on ${m.membership_end_date}. Renew early to avoid interruption.`,
+        user_id: adminId,
+        title: `${title}: ${planName ?? 'Membership'}`,
+        message: `${fullName} (${String(m.member_code ?? '')}) expires ${label} on ${endDate}.`,
         category: 'membership',
         is_read: 0,
         created_at: sqlNow(),
       });
-      notifications.push({
-        user_id: Number(m.user_id),
-        title,
-        created_at: sqlNow(),
-      });
     }
+    notifications.push({ user_id: Number(m.user_id), title, message });
   }
 }
 
@@ -246,6 +326,7 @@ export async function seedDatabaseIfEmpty(): Promise<void> {
     duration_days: 30,
     price: 59,
     benefits: 'Full gym floor access, Locker room & showers, 1 baseline fitness assessment',
+    description: '',
     is_active: 1,
     created_at: sqlNow(),
   });
@@ -254,6 +335,7 @@ export async function seedDatabaseIfEmpty(): Promise<void> {
     duration_days: 90,
     price: 159,
     benefits: 'Full gym floor access, 2 trainer check-ins, Custom workout split, Body composition tracking',
+    description: '',
     is_active: 1,
     created_at: sqlNow(),
   });
@@ -262,6 +344,7 @@ export async function seedDatabaseIfEmpty(): Promise<void> {
     duration_days: 180,
     price: 289,
     benefits: 'Unlimited floor & turf access, Bi-weekly trainer coaching, Custom workout & diet plans, Priority booking',
+    description: '',
     is_active: 1,
     created_at: sqlNow(),
   });
@@ -270,6 +353,7 @@ export async function seedDatabaseIfEmpty(): Promise<void> {
     duration_days: 365,
     price: 499,
     benefits: 'All-access pass, Dedicated personal trainer, Weekly nutrition & progress reviews, Guest passes (2/month)',
+    description: '',
     is_active: 1,
     created_at: sqlNow(),
   });
@@ -285,6 +369,9 @@ export async function seedDatabaseIfEmpty(): Promise<void> {
 
   const memberIds: number[] = [];
   const memberUserIds: number[] = [];
+  const memberPlanIds: Array<number | null> = [];
+  const memberStartDates: Array<string | null> = [];
+  const memberEndDates: Array<string | null> = [];
 
   for (const m of sampleMembers) {
     const uid = await createUser({
@@ -308,10 +395,29 @@ export async function seedDatabaseIfEmpty(): Promise<void> {
       membership_start_date: m.start,
       membership_end_date: m.end,
       membership_status: m.status,
+      qr_token: crypto.randomUUID(),
       created_at: sqlNow(),
     });
     memberUserIds.push(uid);
     memberIds.push(mid);
+    memberPlanIds.push(m.planId);
+    memberStartDates.push(m.start);
+    memberEndDates.push(m.end);
+  }
+
+  // Membership history, matching the main branch's backfill on init.
+  for (let i = 0; i < memberIds.length; i += 1) {
+    if (memberPlanIds[i] && memberStartDates[i] && memberEndDates[i]) {
+      await insertRow(COLLECTIONS.membershipHistory, {
+        member_id: memberIds[i],
+        plan_id: memberPlanIds[i],
+        start_date: memberStartDates[i],
+        end_date: memberEndDates[i],
+        renewal_date: memberStartDates[i],
+        notes: '',
+        created_at: sqlNow(),
+      });
+    }
   }
 
   // Payments
@@ -344,16 +450,16 @@ export async function seedDatabaseIfEmpty(): Promise<void> {
   const recentOffsets = [-9, -7, -6, -4, -3, -1];
   for (const offset of recentOffsets) {
     const date = addDaysISO(today, offset);
-    await insertRow(COLLECTIONS.attendance, { member_id: memberIds[0], date, check_in_time: '07:15', check_out_time: '08:30', notes: 'Morning strength session', created_at: sqlNow() });
+    await insertRow(COLLECTIONS.attendance, { member_id: memberIds[0], date, check_in_time: '07:15', check_out_time: '08:30', check_out_date: date, notes: 'Morning strength session', created_at: sqlNow() });
     if (offset % 2 !== 0) {
-      await insertRow(COLLECTIONS.attendance, { member_id: memberIds[1], date, check_in_time: '17:45', check_out_time: '19:00', notes: 'Evening conditioning', created_at: sqlNow() });
+      await insertRow(COLLECTIONS.attendance, { member_id: memberIds[1], date, check_in_time: '17:45', check_out_time: '19:00', check_out_date: date, notes: 'Evening conditioning', created_at: sqlNow() });
     }
     if (offset > -7) {
-      await insertRow(COLLECTIONS.attendance, { member_id: memberIds[2], date, check_in_time: '18:10', check_out_time: '19:20', notes: 'Hypertrophy split', created_at: sqlNow() });
+      await insertRow(COLLECTIONS.attendance, { member_id: memberIds[2], date, check_in_time: '18:10', check_out_time: '19:20', check_out_date: date, notes: 'Hypertrophy split', created_at: sqlNow() });
     }
   }
-  await insertRow(COLLECTIONS.attendance, { member_id: memberIds[1], date: today, check_in_time: '06:50', check_out_time: '08:05', notes: 'Early barbell session', created_at: sqlNow() });
-  await insertRow(COLLECTIONS.attendance, { member_id: memberIds[2], date: today, check_in_time: '08:15', check_out_time: null, notes: 'Currently checked in', created_at: sqlNow() });
+  await insertRow(COLLECTIONS.attendance, { member_id: memberIds[1], date: today, check_in_time: '06:50', check_out_time: '08:05', check_out_date: today, notes: 'Early barbell session', created_at: sqlNow() });
+  await insertRow(COLLECTIONS.attendance, { member_id: memberIds[2], date: today, check_in_time: '08:15', check_out_time: null, check_out_date: null, notes: 'Currently checked in', created_at: sqlNow() });
 
   // Create the duplicate-prevention locks used by /api/attendance/check-in.
   for (const row of await loadRows(COLLECTIONS.attendance)) {

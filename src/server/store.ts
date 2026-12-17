@@ -177,6 +177,26 @@ export async function insertAttendanceOnce(
   });
 }
 
+/**
+ * Check out an open attendance row atomically. Concurrent scans can both read
+ * the same open row, so the transaction re-checks `check_out_time` before it
+ * writes. Returns null when another request already completed the checkout.
+ */
+export async function checkoutAttendanceOnce(
+  attendanceId: string | number,
+  data: DbRow
+): Promise<DbRow | null> {
+  const db = getDb();
+  return db.runTransaction(async (tx) => {
+    const ref = db.collection('attendance').doc(String(attendanceId));
+    const doc = await tx.get(ref);
+    if (!doc.exists || doc.get('check_out_time')) return null;
+    tx.update(ref, data);
+    const numericId = Number(doc.id);
+    return { ...(doc.data() as DbRow), ...data, id: Number.isFinite(numericId) ? numericId : doc.id };
+  });
+}
+
 /** Add the lock document for an existing attendance row (migration helper). */
 export async function setAttendanceLock(memberId: number, date: string, rowId: number): Promise<void> {
   await getDb()

@@ -11,6 +11,10 @@ import {
   TrendingUp,
   Bell,
   Settings,
+  QrCode,
+  FileSpreadsheet,
+  Waves,
+  CalendarClock,
   LogOut,
   Menu,
   X,
@@ -26,6 +30,8 @@ import { PaymentsModule } from './components/PaymentsModule';
 import { WorkoutsModule } from './components/WorkoutsModule';
 import { DietsModule } from './components/DietsModule';
 import { AttendanceModule } from './components/AttendanceModule';
+import { SteamBathModule } from './components/SteamBathModule';
+import { MemberQrPass } from './components/NotificationsAndProfile';
 import { ProgressModule } from './components/ProgressModule';
 import { NotificationsModule, ProfileSettingsModule } from './components/NotificationsAndProfile';
 
@@ -43,7 +49,11 @@ function getNavItems(role: AuthUser['role']): NavItem[] {
       { id: 'trainers', label: 'Trainers', icon: UserCog },
       { id: 'plans', label: 'Membership Plans', icon: Award },
       { id: 'payments', label: 'Payments', icon: CreditCard },
-      { id: 'attendance', label: 'Attendance', icon: CalendarCheck },
+      { id: 'attendance', label: 'Attendance Management', icon: CalendarCheck },
+      { id: 'attendance-scanner', label: 'QR Scanner', icon: QrCode },
+      { id: 'attendance-reports', label: 'Attendance Reports', icon: FileSpreadsheet },
+      { id: 'steam-appointments', label: 'Steam Bath Appointments', icon: Waves },
+      { id: 'steam-slots', label: 'Steam Bath Slot Management', icon: CalendarClock },
       { id: 'workouts', label: 'Workout Plans', icon: Dumbbell },
       { id: 'diets', label: 'Diet Plans', icon: Utensils },
       { id: 'progress', label: 'Fitness Progress', icon: TrendingUp },
@@ -58,6 +68,7 @@ function getNavItems(role: AuthUser['role']): NavItem[] {
       { id: 'workouts', label: 'Workout Plans', icon: Dumbbell },
       { id: 'diets', label: 'Diet Plans', icon: Utensils },
       { id: 'attendance', label: 'Attendance', icon: CalendarCheck },
+      { id: 'attendance-scanner', label: 'QR Scanner', icon: QrCode },
       { id: 'progress', label: 'Fitness Progress', icon: TrendingUp },
       { id: 'notifications', label: 'Notifications', icon: Bell },
       { id: 'profile', label: 'Profile & Security', icon: Settings },
@@ -67,7 +78,10 @@ function getNavItems(role: AuthUser['role']): NavItem[] {
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'workouts', label: 'My Workouts', icon: Dumbbell },
     { id: 'diets', label: 'My Diet Plan', icon: Utensils },
-    { id: 'attendance', label: 'Attendance', icon: CalendarCheck },
+    { id: 'attendance', label: 'My Attendance', icon: CalendarCheck },
+    { id: 'my-qr-code', label: 'My QR Code', icon: QrCode },
+    { id: 'steam-appointments', label: 'Steam Bath Appointment', icon: Waves },
+    { id: 'my-appointments', label: 'My Appointments', icon: CalendarClock },
     { id: 'progress', label: 'Fitness Progress', icon: TrendingUp },
     { id: 'plans', label: 'Membership Plans', icon: Award },
     { id: 'payments', label: 'Payments & Receipts', icon: CreditCard },
@@ -194,6 +208,18 @@ export default function App() {
         return <DietsModule role={user.role} />;
       case 'attendance':
         return <AttendanceModule role={user.role} />;
+      case 'attendance-scanner':
+        return <AttendanceModule role={user.role} view="scanner" />;
+      case 'attendance-reports':
+        return <AttendanceModule role={user.role} view="reports" />;
+      case 'my-qr-code':
+        return user.role === 'member' ? <MemberQrPass /> : null;
+      case 'steam-appointments':
+        return user.role !== 'trainer' ? <SteamBathModule role={user.role} /> : null;
+      case 'my-appointments':
+        return user.role === 'member' ? <SteamBathModule role={user.role} /> : null;
+      case 'steam-slots':
+        return user.role === 'admin' ? <SteamBathModule role={user.role} mode="slots" /> : null;
       case 'progress':
         return <ProgressModule role={user.role} />;
       case 'notifications':
