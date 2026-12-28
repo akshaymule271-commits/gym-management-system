@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { db } from './db.ts';
+import { COLLECTIONS } from './firebase.ts';
+import { deleteRow, getRow, insertRow, loadRows, sqlNow } from './store.ts';
 
 export type UserRole = 'admin' | 'trainer' | 'member';
 
@@ -26,72 +27,90 @@ function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export function createSession(userId: number): string {
+export async function createSession(userId: number): Promise<string> {
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashToken(rawToken);
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-  db.prepare(`INSERT INTO sessions (user_id, token_hash, expires_at) VALUES (?, ?, ?)`).run(
-    userId,
-    tokenHash,
-    expiresAt
-  );
+  await insertRow(COLLECTIONS.sessions, {
+    user_id: userId,
+    token_hash: tokenHash,
+    expires_at: expiresAt,
+    created_at: sqlNow(),
+  });
   return rawToken;
 }
 
-export function deleteSession(tokenHash: string): void {
-  db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(tokenHash);
+export async function deleteSession(tokenHash: string): Promise<void> {
+  const sessions = await loadRows(COLLECTIONS.sessions);
+  const match = sessions.find((s) => String(s.token_hash) === tokenHash);
+  if (match) await deleteRow(COLLECTIONS.sessions, match.id);
 }
 
-export function getAuthUserById(userId: number): AuthUser | null {
-  const row = db
-    .prepare(
-      `SELECT u.id, u.email, u.username, u.role, u.full_name, u.phone, u.avatar_url, u.is_active,
-              t.id as trainer_id, m.id as member_id
-       FROM users u
-       LEFT JOIN trainers t ON t.user_id = u.id
-       LEFT JOIN members m ON m.user_id = u.id
-       WHERE u.id = ? AND u.is_active = 1`
-    )
-    .get(userId) as AuthUser | undefined;
-  return row ?? null;
+export async function getAuthUserById(userId: number): Promise<AuthUser | null> {
+  const user = await getRow<Record<string, any>>(COLLECTIONS.users, userId);
+  if (!user || !user.is_active) return null;
+
+  const [trainers, members] = await Promise.all([
+    loadRows(COLLECTIONS.trainers),
+    loadRows(COLLECTIONS.members),
+  ]);
+  const trainer = trainers.find((t) => Number(t.user_id) === Number(user.id));
+  const member = members.find((m) => Number(m.user_id) === Number(user.id));
+
+  return {
+    id: Number(user.id),
+    email: String(user.email || ''),
+    username: String(user.username || ''),
+    role: user.role as UserRole,
+    full_name: String(user.full_name || ''),
+    phone: String(user.phone || ''),
+    avatar_url: String(user.avatar_url || ''),
+    is_active: Number(user.is_active) ? 1 : 0,
+    trainer_id: trainer ? Number(trainer.id) : null,
+    member_id: member ? Number(member.id) : null,
+  };
 }
 
-export function requireAuth(req: AuthRequest, res: Response, next: NextFunction): void {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required. Please sign in.' });
-    return;
-  }
-  const rawToken = header.slice('Bearer '.length).trim();
-  if (!rawToken) {
-    res.status(401).json({ error: 'Invalid authentication token.' });
-    return;
-  }
-  const tokenHash = hashToken(rawToken);
-  const sessionRow = db
-    .prepare(`SELECT user_id, expires_at FROM sessions WHERE token_hash = ?`)
-    .get(tokenHash) as { user_id: number; expires_at: string } | undefined;
+export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const header = req.headers.authorization;
+    if (!header || !header.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+    const rawToken = header.slice('Bearer '.length).trim();
+    if (!rawToken) {
+      res.status(401).json({ error: 'Invalid authentication token.' });
+      return;
+    }
+    const tokenHash = hashToken(rawToken);
+    const sessions = await loadRows(COLLECTIONS.sessions);
+    const sessionRow = sessions.find((s) => String(s.token_hash) === tokenHash);
 
-  if (!sessionRow) {
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-    return;
-  }
+    if (!sessionRow) {
+      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      return;
+    }
 
-  if (new Date(sessionRow.expires_at).getTime() < Date.now()) {
-    db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(tokenHash);
-    res.status(401).json({ error: 'Session expired. Please sign in again.' });
-    return;
-  }
+    if (new Date(String(sessionRow.expires_at)).getTime() < Date.now()) {
+      await deleteRow(COLLECTIONS.sessions, sessionRow.id);
+      res.status(401).json({ error: 'Session expired. Please sign in again.' });
+      return;
+    }
 
-  const user = getAuthUserById(sessionRow.user_id);
-  if (!user) {
-    res.status(401).json({ error: 'User account not found or inactive.' });
-    return;
-  }
+    const user = await getAuthUserById(Number(sessionRow.user_id));
+    if (!user) {
+      res.status(401).json({ error: 'User account not found or inactive.' });
+      return;
+    }
 
-  req.user = user;
-  req.sessionTokenHash = tokenHash;
-  next();
+    req.user = user;
+    req.sessionTokenHash = tokenHash;
+    next();
+  } catch (err) {
+    console.error('Auth middleware error:', err);
+    res.status(500).json({ error: 'Authentication check failed.' });
+  }
 }
 
 export function requireRole(...roles: UserRole[]) {

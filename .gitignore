@@ -8,6 +8,8 @@ coverage/
 *.log
 .env*
 !.env.example
+!.env.development.example
+!.env.production.example
 
 # Local SQLite database and WAL/SHM sidecars (created at runtime)
 data/
@@ -17,3 +19,7 @@ data/
 
 # Generated production bundle (created by `npm run build`)
 server.js
+
+# Firebase service account credentials (never commit)
+secrets/
+*service-account*.json
