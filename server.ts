@@ -3,7 +3,7 @@ import express from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
-import { createServer as createViteServer } from 'vite';
+import { fileURLToPath } from 'node:url';
 import { COLLECTIONS } from './src/server/firebase.ts';
 import {
   initSchema,
@@ -43,7 +43,7 @@ import {
   type AuthRequest,
 } from './src/server/auth.ts';
 
-const app = express();
+export const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
 app.use((_req, res, next) => {
@@ -3371,10 +3371,14 @@ app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API route not found.' });
 });
 
-// -------------------- SERVER & VITE SETUP --------------------
+// -------------------- SERVER, VITE & SERVERLESS SETUP --------------------
 
-async function startServer() {
-  const PORT = parsePositiveInt(process.env.PORT, 3000);
+const isVercel = Boolean(process.env.VERCEL);
+
+/** Resolves once Firestore schema, optional demo seed, and startup tasks are done. */
+export const ready = initializeRuntime();
+
+async function initializeRuntime() {
   const isProd = process.env.NODE_ENV === 'production';
 
   await initSchema();
@@ -3390,20 +3394,7 @@ async function startServer() {
   await purgeExpiredSessions();
   await syncMembershipStatusesAndNotify();
 
-  const membershipReminder = setInterval(() => {
-    syncMembershipStatusesAndNotify().catch((err) =>
-      console.error('Scheduled membership reminders failed:', err)
-    );
-  }, 60 * 60 * 1000);
-  membershipReminder.unref();
-
-  if (!isProd) {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
+  if (isProd && !isVercel) {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
@@ -3416,17 +3407,48 @@ async function startServer() {
     });
   }
 
+  // Long-lived timers only make sense for a persistent Node process.
+  if (!isVercel) {
+    const membershipReminder = setInterval(() => {
+      syncMembershipStatusesAndNotify().catch((err) =>
+        console.error('Scheduled membership reminders failed:', err)
+      );
+    }, 60 * 60 * 1000);
+    membershipReminder.unref();
+
+    const sessionCleanup = setInterval(() => {
+      purgeExpiredSessions().catch((err) => console.error('Session cleanup error:', err));
+    }, 60 * 60 * 1000);
+    sessionCleanup.unref();
+  }
+}
+
+function isDirectRun(): boolean {
+  if (isVercel) return false;
+  const entry = process.argv[1];
+  if (!entry) return false;
+  return path.resolve(entry) === fileURLToPath(import.meta.url);
+}
+
+async function listen() {
+  await ready;
+  const PORT = parsePositiveInt(process.env.PORT, 3000);
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`IronPeak Gym Management System listening on http://0.0.0.0:${PORT}`);
   });
-
-  const sessionCleanup = setInterval(() => {
-    purgeExpiredSessions().catch((err) => console.error('Session cleanup error:', err));
-  }, 60 * 60 * 1000);
-  sessionCleanup.unref();
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (isDirectRun()) {
+  listen().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
