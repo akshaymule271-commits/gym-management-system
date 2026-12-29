@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import { COLLECTIONS } from './firebase.ts';
 import {
+  claimOnce,
   countRows,
+  deleteRow,
   deleteWhere,
   getRow,
   insertRow,
@@ -246,7 +248,7 @@ export async function createNotification(
   });
 }
 
-export async function seedDatabaseIfEmpty(): Promise<void> {
+async function seedDemoData(): Promise<void> {
   const existingUsers = await countRows(COLLECTIONS.users);
   if (existingUsers > 0) return;
 
@@ -490,6 +492,20 @@ export async function seedDatabaseIfEmpty(): Promise<void> {
   await insertRow(COLLECTIONS.notifications, { user_id: memberUserIds[4], title: 'Payment Pending Verification', message: 'Your UPI payment of $159.00 (UPI-882104) is awaiting admin confirmation.', category: 'payment', is_read: 0, created_at: sqlNow() });
 
   await syncMembershipStatusesAndNotify();
+}
+
+/**
+ * Seed demo data at most once across concurrent serverless cold starts.
+ * The lock is released if seeding fails so a later request can retry.
+ */
+export async function seedDatabaseIfEmpty(): Promise<void> {
+  if (!(await claimOnce('demo_seed'))) return;
+  try {
+    await seedDemoData();
+  } catch (err) {
+    await deleteRow(COLLECTIONS.locks, 'demo_seed').catch(() => undefined);
+    throw err;
+  }
 }
 
 // Helpers used by server routes (moved from server.ts so they are async/Firestore-backed).

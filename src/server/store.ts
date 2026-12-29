@@ -1,5 +1,5 @@
 import type { Transaction, WriteBatch } from 'firebase-admin/firestore';
-import { getDb } from './firebase.ts';
+import { COLLECTIONS, getDb } from './firebase.ts';
 
 export type DbRow = Record<string, any>;
 
@@ -194,6 +194,22 @@ export async function checkoutAttendanceOnce(
     tx.update(ref, data);
     const numericId = Number(doc.id);
     return { ...(doc.data() as DbRow), ...data, id: Number.isFinite(numericId) ? numericId : doc.id };
+  });
+}
+
+/**
+ * Atomically claim a one-time initialization task. Concurrent serverless cold
+ * starts all call seedDatabaseIfEmpty(); without a shared lock, several
+ * instances can each observe an empty collection and seed duplicate rows.
+ */
+export async function claimOnce(lockName: string): Promise<boolean> {
+  const db = getDb();
+  const ref = db.collection(COLLECTIONS.locks).doc(lockName);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (snap.exists) return false;
+    tx.set(ref, { created_at: sqlNow() });
+    return true;
   });
 }
 
