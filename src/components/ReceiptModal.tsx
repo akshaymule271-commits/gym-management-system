@@ -1,3 +1,4 @@
+import { formatCurrency } from '../lib/currency';
 import React, { useEffect, useState } from 'react';
 import { Printer, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
@@ -34,8 +35,8 @@ export function ReceiptModal({
   }, [paymentId]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-      <div className="w-full max-w-lg rounded-lg border border-slate-200 bg-white shadow-xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/50 p-3 sm:p-4">
+      <div className="my-auto max-h-[calc(100dvh-1.5rem)] w-full max-w-lg overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl">
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 no-print">
           <h3 className="text-base font-semibold text-slate-900">Official Payment Receipt</h3>
           <div className="flex items-center gap-2">
@@ -105,7 +106,7 @@ export function ReceiptModal({
                     Membership Fee {receipt.plan_name ? `(${receipt.plan_name})` : ''}
                   </span>
                   <span className="font-mono-tabular font-semibold text-slate-900">
-                    ${Number(receipt.amount).toFixed(2)}
+                    {formatCurrency(receipt.amount)}
                   </span>
                 </div>
                 {receipt.notes && (
@@ -120,7 +121,7 @@ export function ReceiptModal({
                     : 'Pending Administrator Confirmation'}
                 </span>
                 <span className="font-mono-tabular text-base font-bold text-slate-900">
-                  Total Paid: ${receipt.status === 'Completed' ? Number(receipt.amount).toFixed(2) : '0.00'}
+                  Total Paid: {formatCurrency(receipt.status === 'Completed' ? receipt.amount : 0)}
                 </span>
               </div>
             </div>

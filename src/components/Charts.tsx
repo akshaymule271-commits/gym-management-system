@@ -1,3 +1,4 @@
+import { formatCurrency } from '../lib/currency';
 import React, { useState } from 'react';
 
 interface BarDatum {
@@ -44,8 +45,7 @@ export function SimpleBarChart({
             >
               {isHovered && (
                 <div className="absolute -top-2 z-10 whitespace-nowrap rounded bg-slate-900 px-2 py-1 text-xs font-medium text-white shadow-sm tabular-nums">
-                  {item.label}: {item.value}
-                  {unit}
+                  {item.label}: {unit.trim() === '\u20B9' ? formatCurrency(item.value) : `${item.value}${unit}`}
                 </div>
               )}
               <div

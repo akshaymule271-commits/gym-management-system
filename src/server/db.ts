@@ -16,6 +16,42 @@ export const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA foreign_keys = ON;');
 
+/** Convert a legacy USD database exactly once, before it is exposed by the API. */
+function migrateLegacyCurrency(): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS application_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  const current = db.prepare(`SELECT value FROM application_settings WHERE key = 'currency'`).get() as { value: string } | undefined;
+  if (current?.value === 'INR') return;
+
+  const configuredRate = Number(process.env.USD_INR_EXCHANGE_RATE ?? '83');
+  if (!Number.isFinite(configuredRate) || configuredRate <= 0) {
+    throw new Error('USD_INR_EXCHANGE_RATE must be a positive number.');
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // Only existing records are converted. New installs seed INR values below.
+    for (const table of ['membership_plans', 'trainers', 'payments', 'fines']) {
+      db.prepare(`UPDATE ${table} SET ${table === 'membership_plans' ? 'price' : table === 'trainers' ? 'salary' : 'amount'} = ROUND(${table === 'membership_plans' ? 'price' : table === 'trainers' ? 'salary' : 'amount'} * ?, 2)`).run(configuredRate);
+    }
+    const notificationRows = db.prepare(`SELECT id, message FROM notifications WHERE message LIKE '%$%'`).all() as Array<{ id: number; message: string }>;
+    const updateNotification = db.prepare(`UPDATE notifications SET message = ? WHERE id = ?`);
+    const notificationFormatter = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    for (const notification of notificationRows) {
+      const message = notification.message.replace(/\$\s?([\d,]+(?:\.\d{1,2})?)/g, (_match, rawAmount: string) => {
+        const usdAmount = Number(rawAmount.replaceAll(',', ''));
+        return `₹${notificationFormatter.format(usdAmount * configuredRate)}`;
+      });
+      updateNotification.run(message, notification.id);
+    }
+    db.prepare(`INSERT INTO application_settings (key, value) VALUES ('currency', 'INR') ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run();
+    db.prepare(`INSERT INTO application_settings (key, value) VALUES ('legacy_usd_inr_rate', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(String(configuredRate));
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -70,6 +106,11 @@ export function initSchema(): void {
       avatar_url TEXT NOT NULL DEFAULT '',
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS application_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS sessions (
@@ -321,6 +362,8 @@ export function initSchema(): void {
     WHERE m.plan_id IS NOT NULL AND m.membership_start_date IS NOT NULL AND m.membership_end_date IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM membership_history h WHERE h.member_id = m.id)
   `);
+
+  migrateLegacyCurrency();
 }
 
 export function syncMembershipStatusesAndNotify(): void {
@@ -447,7 +490,7 @@ export function seedDatabaseIfEmpty(): void {
       Number(trainer1Res.lastInsertRowid),
       'Strength & Conditioning',
       8,
-      6200,
+      62000,
       'NSCA certified coach focused on barbell mechanics, Olympic lifts, and athletic power.'
     ).lastInsertRowid
   );
@@ -456,7 +499,7 @@ export function seedDatabaseIfEmpty(): void {
       Number(trainer2Res.lastInsertRowid),
       'Hypertrophy & Sports Nutrition',
       6,
-      5400,
+      54000,
       'Specialist in structured body recomposition, progressive overload, and macro planning.'
     ).lastInsertRowid
   );
@@ -465,7 +508,7 @@ export function seedDatabaseIfEmpty(): void {
       Number(trainer3Res.lastInsertRowid),
       'Mobility & Functional Conditioning',
       5,
-      4900,
+      49000,
       'Focused on endurance conditioning, core stability, and injury-preventive mobility.'
     ).lastInsertRowid
   );
@@ -478,7 +521,7 @@ export function seedDatabaseIfEmpty(): void {
     insertPlan.run(
       'Monthly',
       30,
-      59,
+      4900,
       'Full gym floor access, Locker room & showers, 1 baseline fitness assessment'
     ).lastInsertRowid
   );
@@ -486,7 +529,7 @@ export function seedDatabaseIfEmpty(): void {
     insertPlan.run(
       'Quarterly',
       90,
-      159,
+      13200,
       'Full gym floor access, 2 trainer check-ins, Custom workout split, Body composition tracking'
     ).lastInsertRowid
   );
@@ -494,7 +537,7 @@ export function seedDatabaseIfEmpty(): void {
     insertPlan.run(
       'Half-Yearly',
       180,
-      289,
+      23900,
       'Unlimited floor & turf access, Bi-weekly trainer coaching, Custom workout & diet plans, Priority booking'
     ).lastInsertRowid
   );
@@ -502,7 +545,7 @@ export function seedDatabaseIfEmpty(): void {
     insertPlan.run(
       'Yearly',
       365,
-      499,
+      41400,
       'All-access pass, Dedicated personal trainer, Weekly nutrition & progress reviews, Guest passes (2/month)'
     ).lastInsertRowid
   );
@@ -656,12 +699,12 @@ export function seedDatabaseIfEmpty(): void {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
 
-  insertPayment.run(memberIds[0], pYearly, 499, addDaysISO(today, -120), 'Card', 'TXN-984120', 'Completed', adminUserId, addDaysISO(today, -120) + 'T09:15:00Z', 'RCP-2026-0001', 'Annual upfront payment');
-  insertPayment.run(memberIds[1], pQuarterly, 159, addDaysISO(today, -86), 'UPI', 'UPI-442190', 'Completed', adminUserId, addDaysISO(today, -86) + 'T11:20:00Z', 'RCP-2026-0002', 'Quarterly renewal');
-  insertPayment.run(memberIds[2], pHalfYearly, 289, addDaysISO(today, -45), 'Card', 'TXN-991043', 'Completed', adminUserId, addDaysISO(today, -45) + 'T16:40:00Z', 'RCP-2026-0003', 'Half-yearly enrollment');
-  insertPayment.run(memberIds[3], pMonthly, 59, addDaysISO(today, -40), 'Cash', 'CASH-0018', 'Completed', adminUserId, addDaysISO(today, -40) + 'T10:05:00Z', 'RCP-2026-0004', 'Initial monthly fee');
-  insertPayment.run(memberIds[4], pQuarterly, 159, addDaysISO(today, -1), 'UPI', 'UPI-882104', 'Pending', null, null, 'RCP-2026-0005', 'Awaiting UPI settlement verification');
-  insertPayment.run(memberIds[5], pMonthly, 59, addDaysISO(today, -25), 'Card', 'TXN-998812', 'Completed', adminUserId, addDaysISO(today, -25) + 'T14:10:00Z', 'RCP-2026-0006', 'Monthly card payment');
+  insertPayment.run(memberIds[0], pYearly, 41400, addDaysISO(today, -120), 'Card', 'TXN-984120', 'Completed', adminUserId, addDaysISO(today, -120) + 'T09:15:00Z', 'RCP-2026-0001', 'Annual upfront payment');
+  insertPayment.run(memberIds[1], pQuarterly, 13200, addDaysISO(today, -86), 'UPI', 'UPI-442190', 'Completed', adminUserId, addDaysISO(today, -86) + 'T11:20:00Z', 'RCP-2026-0002', 'Quarterly renewal');
+  insertPayment.run(memberIds[2], pHalfYearly, 23900, addDaysISO(today, -45), 'Card', 'TXN-991043', 'Completed', adminUserId, addDaysISO(today, -45) + 'T16:40:00Z', 'RCP-2026-0003', 'Half-yearly enrollment');
+  insertPayment.run(memberIds[3], pMonthly, 4900, addDaysISO(today, -40), 'Cash', 'CASH-0018', 'Completed', adminUserId, addDaysISO(today, -40) + 'T10:05:00Z', 'RCP-2026-0004', 'Initial monthly fee');
+  insertPayment.run(memberIds[4], pQuarterly, 13200, addDaysISO(today, -1), 'UPI', 'UPI-882104', 'Pending', null, null, 'RCP-2026-0005', 'Awaiting UPI settlement verification');
+  insertPayment.run(memberIds[5], pMonthly, 4900, addDaysISO(today, -25), 'Card', 'TXN-998812', 'Completed', adminUserId, addDaysISO(today, -25) + 'T14:10:00Z', 'RCP-2026-0006', 'Monthly card payment');
 
   // Workout plans for Sophia (memberIds[0]), Liam (memberIds[1]), Noah (memberIds[2])
   const insertWorkout = db.prepare(
@@ -740,10 +783,10 @@ export function seedDatabaseIfEmpty(): void {
   const insertNotif = db.prepare(
     `INSERT INTO notifications (user_id, title, message, category, is_read) VALUES (?, ?, ?, ?, ?)`
   );
-  insertNotif.run(memberUserIds[0], 'Payment Confirmed', 'Your payment of $499.00 (Receipt RCP-2026-0001) for Yearly plan is confirmed.', 'payment', 1);
+  insertNotif.run(memberUserIds[0], 'Payment Confirmed', 'Your payment of ₹41,400.00 (Receipt RCP-2026-0001) for Yearly plan is confirmed.', 'payment', 1);
   insertNotif.run(memberUserIds[0], 'New Workout Plan Assigned', 'Coach Elena Jenkins assigned "Upper Body Push & Pull" to your weekly schedule.', 'workout', 0);
   insertNotif.run(memberUserIds[0], 'Diet Plan Updated', 'Coach Elena Jenkins updated your Breakfast, Lunch, Snacks, and Dinner targets.', 'diet', 0);
-  insertNotif.run(memberUserIds[4], 'Payment Pending Verification', 'Your UPI payment of $159.00 (UPI-882104) is awaiting admin confirmation.', 'payment', 0);
+  insertNotif.run(memberUserIds[4], 'Payment Pending Verification', 'Your UPI payment of ₹13,200.00 (UPI-882104) is awaiting admin confirmation.', 'payment', 0);
 
   db.exec(`
     INSERT INTO membership_history (member_id, plan_id, start_date, end_date, renewal_date)

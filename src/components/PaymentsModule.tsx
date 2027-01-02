@@ -1,3 +1,4 @@
+import { formatCurrency } from '../lib/currency';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Plus, CheckCircle, FileText, Search, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
@@ -49,7 +50,7 @@ function FinesManager({ role, members }: { role: UserRole; members: MemberRecord
       <input required minLength={3} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Reason for fine" className="rounded border border-slate-300 px-3 py-2 text-sm" />
       <button className="rounded bg-slate-900 px-4 py-2 text-sm font-medium text-white">Add Fine</button>
     </form>}
-    <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead className="text-xs text-slate-500"><tr><th className="py-2">Member</th><th>Reason</th><th>Amount</th><th>Status</th>{role === 'admin' && <th>Actions</th>}</tr></thead><tbody className="divide-y divide-slate-100">{fines.length ? fines.map((fine) => <tr key={fine.id}><td className="py-2">{fine.member_name}<span className="block text-xs text-slate-500">{fine.member_code}</span></td><td>{fine.reason}</td><td>${Number(fine.amount).toFixed(2)}</td><td><StatusText status={fine.status} /></td>{role === 'admin' && <td className="space-x-2">{fine.status === 'Pending' && <><button type="button" onClick={() => updateFine(fine, 'Paid')} className="text-xs font-medium text-emerald-700 hover:underline">Mark Paid</button><button type="button" onClick={() => updateFine(fine, 'Waived')} className="text-xs font-medium text-slate-600 hover:underline">Waive</button></>}</td>}</tr>) : <tr><td colSpan={role === 'admin' ? 5 : 4} className="py-6 text-center text-slate-500">No fines recorded.</td></tr>}</tbody></table></div>
+    <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead className="text-xs text-slate-500"><tr><th className="py-2">Member</th><th>Reason</th><th>Amount</th><th>Status</th>{role === 'admin' && <th>Actions</th>}</tr></thead><tbody className="divide-y divide-slate-100">{fines.length ? fines.map((fine) => <tr key={fine.id}><td className="py-2">{fine.member_name}<span className="block text-xs text-slate-500">{fine.member_code}</span></td><td>{fine.reason}</td><td>{formatCurrency(fine.amount)}</td><td><StatusText status={fine.status} /></td>{role === 'admin' && <td className="space-x-2">{fine.status === 'Pending' && <><button type="button" onClick={() => updateFine(fine, 'Paid')} className="text-xs font-medium text-emerald-700 hover:underline">Mark Paid</button><button type="button" onClick={() => updateFine(fine, 'Waived')} className="text-xs font-medium text-slate-600 hover:underline">Waive</button></>}</td>}</tr>) : <tr><td colSpan={role === 'admin' ? 5 : 4} className="py-6 text-center text-slate-500">No fines recorded.</td></tr>}</tbody></table></div>
   </section>;
 }
 
@@ -74,7 +75,7 @@ export function PaymentsModule({ role }: { role: UserRole }) {
   const [form, setForm] = useState({
     member_id: '',
     plan_id: '',
-    amount: '59',
+    amount: '4900',
     payment_date: new Date().toISOString().slice(0, 10),
     payment_method: 'UPI' as 'Cash' | 'UPI' | 'Card',
     transaction_id: '',
@@ -196,13 +197,13 @@ export function PaymentsModule({ role }: { role: UserRole }) {
           <div className="rounded-lg border border-slate-200 bg-white p-4">
             <div className="text-xs font-medium text-slate-500">Confirmed Revenue</div>
             <div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">
-              ${Number(summary.total_completed).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+              {formatCurrency(summary.total_completed)}
             </div>
           </div>
           <div className="rounded-lg border border-slate-200 bg-white p-4">
             <div className="text-xs font-medium text-slate-500">Pending Confirmation</div>
             <div className="mt-1 font-mono-tabular text-2xl font-bold text-amber-700">
-              ${Number(summary.total_pending).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+              {formatCurrency(summary.total_pending)}
             </div>
           </div>
         </div>
@@ -315,7 +316,7 @@ export function PaymentsModule({ role }: { role: UserRole }) {
                     <div className="font-mono-tabular text-xs text-slate-500">{py.transaction_id}</div>
                   </td>
                   <td className="px-4 py-3 text-right font-mono-tabular font-semibold text-slate-900">
-                    ${Number(py.amount).toFixed(2)}
+                    {formatCurrency(py.amount)}
                   </td>
                   <td className="px-4 py-3">
                     <StatusText status={py.status} />
@@ -377,8 +378,8 @@ export function PaymentsModule({ role }: { role: UserRole }) {
 
       {/* Record Payment Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <div className="w-full max-w-md rounded-lg border border-slate-200 bg-white shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/50 p-3 sm:p-4">
+          <div className="my-auto max-h-[calc(100dvh-1.5rem)] w-full max-w-md overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
               <h3 className="text-base font-semibold text-slate-900">Record Membership Fee Payment</h3>
               <button
@@ -389,7 +390,7 @@ export function PaymentsModule({ role }: { role: UserRole }) {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <form onSubmit={handleRecordPayment} className="p-6 space-y-4">
+            <form onSubmit={handleRecordPayment} className="space-y-4 p-4 sm:p-6">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Member</label>
                 <select
@@ -406,7 +407,7 @@ export function PaymentsModule({ role }: { role: UserRole }) {
                 </select>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Membership Plan</label>
                   <select
@@ -425,13 +426,13 @@ export function PaymentsModule({ role }: { role: UserRole }) {
                     <option value="">Custom / Other</option>
                     {plans.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.name} (${p.price})
+                        {p.name} ({formatCurrency(p.price)})
                       </option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Amount ($)</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Amount (&#8377;)</label>
                   <input
                     type="number"
                     min="0.01"
@@ -444,7 +445,7 @@ export function PaymentsModule({ role }: { role: UserRole }) {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Payment Method</label>
                   <select

@@ -24,6 +24,7 @@ import {
   requireRole,
   type AuthRequest,
 } from './src/server/auth.ts';
+import { formatCurrency } from './src/lib/currency.ts';
 
 initSchema();
 seedDatabaseIfEmpty();
@@ -1621,7 +1622,7 @@ app.post('/api/payments', requireAuth, requireRole('admin'), (req, res) => {
     createNotification(
       member.user_id,
       'Payment Recorded (Pending Confirmation)',
-      `Payment of $${cleanAmount.toFixed(2)} via ${payment_method} (${String(transaction_id).trim()}) is recorded and awaiting confirmation.`,
+      `Payment of ${formatCurrency(cleanAmount)} via ${payment_method} (${String(transaction_id).trim()}) is recorded and awaiting confirmation.`,
       'payment'
     );
 
@@ -1681,7 +1682,7 @@ app.patch('/api/payments/:id/confirm', requireAuth, requireRole('admin'), (req: 
       createNotification(
         member.user_id,
         'Payment Confirmed',
-        `Your payment of $${Number(payment.amount).toFixed(2)} (Receipt ${payment.receipt_number}) has been confirmed.`,
+        `Your payment of ${formatCurrency(payment.amount)} (Receipt ${payment.receipt_number}) has been confirmed.`,
         'payment'
       );
 
@@ -1758,7 +1759,7 @@ app.post('/api/fines', requireAuth, requireRole('admin'), (req, res) => {
       return;
     }
     const result = db.prepare(`INSERT INTO fines (member_id, amount, reason, issued_by) VALUES (?, ?, ?, ?)`).run(memberId, amount, reason, (req as AuthRequest).user!.id);
-    createNotification(member.user_id, 'Gym Fine Issued', `A fine of $${amount.toFixed(2)} was added: ${reason}`, 'general');
+    createNotification(member.user_id, 'Gym Fine Issued', `A fine of ${formatCurrency(amount)} was added: ${reason}`, 'general');
     res.status(201).json({ id: Number(result.lastInsertRowid) });
   } catch (err) {
     console.error('Create fine error:', err);
