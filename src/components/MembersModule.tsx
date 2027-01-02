@@ -1,3 +1,4 @@
+import { formatCurrency } from '../lib/currency';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Plus, Search, Pencil, Trash2, RefreshCw, UserCheck, X, QrCode } from 'lucide-react';
 import { apiFetch } from '../lib/api';
@@ -448,8 +449,8 @@ export function MembersModule({ role }: { role: UserRole }) {
 
       {/* Add/Edit Member Modal */}
       {showFormModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <div className="w-full max-w-lg rounded-lg border border-slate-200 bg-white shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/50 p-3 sm:p-4">
+          <div className="my-auto max-h-[calc(100dvh-1.5rem)] w-full max-w-lg overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
               <h3 className="text-base font-semibold text-slate-900">
                 {editingMember ? 'Update Member Record' : 'Register New Member'}
@@ -574,7 +575,7 @@ export function MembersModule({ role }: { role: UserRole }) {
                       <option value="">Pending / No Plan</option>
                       {plans.filter((p) => p.is_active).map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.name} (${p.price})
+                          {p.name} ({formatCurrency(p.price)})
                         </option>
                       ))}
                     </select>
@@ -633,8 +634,8 @@ export function MembersModule({ role }: { role: UserRole }) {
 
       {/* Renew / Assign Plan Modal */}
       {renewMember && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <div className="w-full max-w-md rounded-lg border border-slate-200 bg-white shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/50 p-3 sm:p-4">
+          <div className="my-auto max-h-[calc(100dvh-1.5rem)] w-full max-w-md overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
               <h3 className="text-base font-semibold text-slate-900">
                 Assign or Renew Membership
@@ -647,7 +648,7 @@ export function MembersModule({ role }: { role: UserRole }) {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <form onSubmit={handleRenewSubmit} className="p-6 space-y-4">
+            <form onSubmit={handleRenewSubmit} className="space-y-4 p-4 sm:p-6">
               <div className="text-sm text-slate-700">
                 Member: <span className="font-semibold text-slate-900">{renewMember.full_name}</span>{' '}
                 ({renewMember.member_code})
@@ -664,12 +665,12 @@ export function MembersModule({ role }: { role: UserRole }) {
                 >
                   {plans.filter((p) => p.is_active).map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name} — {p.duration_days} days (${p.price})
+                      {p.name} — {p.duration_days} days ({formatCurrency(p.price)})
                     </option>
                   ))}
                 </select>
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div><label className="block text-xs font-medium text-slate-700 mb-1">Payment Method</label><select value={renewPaymentMethod} onChange={(e) => setRenewPaymentMethod(e.target.value as 'Cash' | 'UPI' | 'Card')} className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm"><option>Cash</option><option>UPI</option><option>Card</option></select></div>
                 <div><label className="block text-xs font-medium text-slate-700 mb-1">Payment Reference</label><input required value={renewTransactionId} onChange={(e) => setRenewTransactionId(e.target.value)} className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm" /></div>
               </div>
@@ -695,8 +696,8 @@ export function MembersModule({ role }: { role: UserRole }) {
 
       {/* Assign Trainer Modal */}
       {assignTrainerMember && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <div className="w-full max-w-md rounded-lg border border-slate-200 bg-white shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/50 p-3 sm:p-4">
+          <div className="my-auto max-h-[calc(100dvh-1.5rem)] w-full max-w-md overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
               <h3 className="text-base font-semibold text-slate-900">Assign Personal Trainer</h3>
               <button
@@ -707,7 +708,7 @@ export function MembersModule({ role }: { role: UserRole }) {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <form onSubmit={handleAssignTrainerSubmit} className="p-6 space-y-4">
+            <form onSubmit={handleAssignTrainerSubmit} className="space-y-4 p-4 sm:p-6">
               <div className="text-sm text-slate-700">
                 Assigning coach for{' '}
                 <span className="font-semibold text-slate-900">{assignTrainerMember.full_name}</span>
@@ -746,7 +747,7 @@ export function MembersModule({ role }: { role: UserRole }) {
           </div>
         </div>
       )}
-      {memberQr && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"><div className="w-full max-w-sm rounded-lg bg-white p-6 text-center shadow-xl"><div className="flex justify-end"><button type="button" onClick={() => setMemberQr(null)} aria-label="Close QR code" className="rounded p-1 text-slate-500 hover:bg-slate-100"><X className="h-4 w-4" /></button></div><h3 className="font-semibold text-slate-900">{memberQr.full_name}</h3><p className="text-xs text-slate-500">{memberQr.member_code}</p><img src={memberQr.image} alt={`QR code for ${memberQr.member_code}`} className="mx-auto mt-4 h-60 w-60" /><a href={memberQr.image} download={`ironpeak-${memberQr.member_code}-qr.png`} className="mt-4 inline-flex rounded-md bg-slate-900 px-4 py-2 text-sm text-white">Download QR code</a></div></div>}
+      {memberQr && <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/50 p-3 sm:p-4"><div className="w-full max-w-sm rounded-lg bg-white p-6 text-center shadow-xl"><div className="flex justify-end"><button type="button" onClick={() => setMemberQr(null)} aria-label="Close QR code" className="rounded p-1 text-slate-500 hover:bg-slate-100"><X className="h-4 w-4" /></button></div><h3 className="font-semibold text-slate-900">{memberQr.full_name}</h3><p className="text-xs text-slate-500">{memberQr.member_code}</p><img src={memberQr.image} alt={`QR code for ${memberQr.member_code}`} className="mx-auto mt-4 h-60 w-60" /><a href={memberQr.image} download={`ironpeak-${memberQr.member_code}-qr.png`} className="mt-4 inline-flex rounded-md bg-slate-900 px-4 py-2 text-sm text-white">Download QR code</a></div></div>}
     </div>
   );
 }

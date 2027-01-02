@@ -2,6 +2,7 @@ from datetime import date, timedelta
 from django.contrib.auth.models import AbstractUser
 from django.db import models
 from django.utils import timezone
+from .currency import format_inr
 
 
 class User(AbstractUser):
@@ -25,7 +26,7 @@ class MembershipPlan(models.Model):
         db_table = 'membership_plans'
 
     def __str__(self):
-        return f"{self.name} (${self.price})"
+        return f"{self.name} ({format_inr(self.price)})"
 
 
 class Trainer(models.Model):
@@ -105,7 +106,7 @@ class Payment(models.Model):
         Notification.objects.create(
             user=self.member.user,
             title='Payment Confirmed',
-            message=f'Payment of ${self.amount} (Receipt {self.receipt_number}) is confirmed.',
+            message=f'Payment of {format_inr(self.amount)} (Receipt {self.receipt_number}) is confirmed.',
             category='payment',
         )
 

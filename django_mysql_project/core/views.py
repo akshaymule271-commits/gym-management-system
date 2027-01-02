@@ -27,6 +27,7 @@ from .models import (
     FitnessProgress,
     Notification,
 )
+from .currency import format_inr
 
 
 def register_view(request):
@@ -55,13 +56,15 @@ def register_view(request):
 def dashboard_view(request):
     today = date.today()
     if request.user.role == 'admin':
+        total_revenue = Payment.objects.filter(status='Completed').aggregate(Sum('amount'))['amount__sum'] or 0
         context = {
             'total_members': Member.objects.count(),
             'active_members': Member.objects.filter(membership_status='Active').count(),
             'expired_members': Member.objects.filter(membership_status='Expired').count(),
             'total_trainers': Trainer.objects.count(),
             'today_attendance': Attendance.objects.filter(date=today).count(),
-            'total_revenue': Payment.objects.filter(status='Completed').aggregate(Sum('amount'))['amount__sum'] or 0,
+            'total_revenue': total_revenue,
+            'total_revenue_inr': format_inr(total_revenue),
             'pending_payments': Payment.objects.filter(status='Pending').aggregate(Sum('amount'))['amount__sum'] or 0,
             'upcoming_expirations': Member.objects.filter(
                 membership_status='Active',

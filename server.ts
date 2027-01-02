@@ -42,6 +42,7 @@ import {
   requireRole,
   type AuthRequest,
 } from './src/server/auth.ts';
+import { formatCurrency } from './src/lib/currency.ts';
 
 export const app = express();
 app.disable('x-powered-by');
@@ -1291,6 +1292,7 @@ app.post('/api/members/:id/renew', requireAuth, requireRole('admin'), async (req
       member_id: memberId,
       plan_id: Number(plan.id),
       amount: Number(plan.price || 0),
+      currency_code: 'INR',
       payment_date: today,
       payment_method: method,
       transaction_id: txnId,
@@ -1385,6 +1387,7 @@ app.post('/api/trainers', requireAuth, requireRole('admin'), async (req, res) =>
       specialization: String(specialization).trim(),
       experience_years: Math.max(0, Number(experience_years) || 1),
       salary: Math.max(0, Number(salary) || 0),
+      currency_code: 'INR',
       bio: String(bio || '').trim(),
       created_at: sqlNow(),
     });
@@ -1420,6 +1423,7 @@ app.patch('/api/trainers/:id', requireAuth, requireRole('admin'), async (req, re
       specialization: specialization ? String(specialization).trim() : existing.specialization,
       experience_years: experience_years !== undefined ? Math.max(0, Number(experience_years)) : existing.experience_years,
       salary: salary !== undefined ? Math.max(0, Number(salary)) : existing.salary,
+      currency_code: 'INR',
       bio: bio !== undefined ? String(bio).trim() : existing.bio,
     });
     res.json({ ok: true });
@@ -1512,6 +1516,7 @@ app.post('/api/plans', requireAuth, requireRole('admin'), async (req, res) => {
       name: String(name).trim(),
       duration_days: Math.max(1, Number(duration_days)),
       price: Math.max(0, Number(price)),
+      currency_code: 'INR',
       benefits: String(benefits || '').trim(),
       description: String(description || '').trim(),
       is_active: is_active === 0 ? 0 : 1,
@@ -1537,6 +1542,7 @@ app.patch('/api/plans/:id', requireAuth, requireRole('admin'), async (req, res) 
       name: name ? String(name).trim() : existing.name,
       duration_days: duration_days ? Math.max(1, Number(duration_days)) : existing.duration_days,
       price: price !== undefined ? Math.max(0, Number(price)) : existing.price,
+      currency_code: 'INR',
       benefits: benefits !== undefined ? String(benefits).trim() : existing.benefits,
       description: description !== undefined ? String(description).trim() : existing.description ?? '',
       is_active: is_active === undefined ? (existing.is_active === undefined ? 1 : existing.is_active) : is_active ? 1 : 0,
@@ -1652,6 +1658,7 @@ app.post('/api/payments', requireAuth, requireRole('admin'), async (req, res) =>
       member_id: Number(member.id),
       plan_id: plan_id ? Number(plan_id) : null,
       amount: cleanAmount,
+      currency_code: 'INR',
       payment_date: payDate,
       payment_method,
       transaction_id: String(transaction_id).trim(),
@@ -1666,7 +1673,7 @@ app.post('/api/payments', requireAuth, requireRole('admin'), async (req, res) =>
     await createNotification(
       Number(member.user_id),
       'Payment Recorded (Pending Confirmation)',
-      `Payment of $${cleanAmount.toFixed(2)} via ${payment_method} (${String(transaction_id).trim()}) is recorded and awaiting confirmation.`,
+      `Payment of ${formatCurrency(cleanAmount)} via ${payment_method} (${String(transaction_id).trim()}) is recorded and awaiting confirmation.`,
       'payment'
     );
     res.status(201).json({ id, receipt_number: receiptNumber, status: 'Pending' });
@@ -1732,7 +1739,7 @@ app.patch('/api/payments/:id/confirm', requireAuth, requireRole('admin'), async 
     await createNotification(
       Number(member.user_id),
       'Payment Confirmed',
-      `Your payment of $${Number(payment.amount).toFixed(2)} (Receipt ${payment.receipt_number}) has been confirmed.`,
+      `Your payment of ${formatCurrency(payment.amount)} (Receipt ${payment.receipt_number}) has been confirmed.`,
       'payment'
     );
     res.json({ ok: true, status: 'Completed' });
@@ -1827,6 +1834,7 @@ app.post('/api/fines', requireAuth, requireRole('admin'), async (req: AuthReques
     const fineId = await insertRow(COLLECTIONS.fines, {
       member_id: memberId,
       amount,
+      currency_code: 'INR',
       reason,
       status: 'Pending',
       issued_by: req.user!.id,
@@ -1836,7 +1844,7 @@ app.post('/api/fines', requireAuth, requireRole('admin'), async (req: AuthReques
     await createNotification(
       Number(member.user_id),
       'Gym Fine Issued',
-      `A fine of $${amount.toFixed(2)} was added: ${reason}`,
+      `A fine of ${formatCurrency(amount)} was added: ${reason}`,
       'general'
     );
     res.status(201).json({ id: fineId });

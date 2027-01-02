@@ -262,8 +262,8 @@ export function DietsModule({ role }: { role: UserRole }) {
       )}
 
       {showModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <div className="w-full max-w-lg rounded-lg border border-slate-200 bg-white shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/50 p-3 sm:p-4">
+          <div className="my-auto max-h-[calc(100dvh-1.5rem)] w-full max-w-lg overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
               <h3 className="text-base font-semibold text-slate-900">
                 {editing ? 'Update Diet Meal' : 'Assign Diet Meal'}
@@ -276,7 +276,7 @@ export function DietsModule({ role }: { role: UserRole }) {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <form onSubmit={handleSave} className="p-6 space-y-4">
+            <form onSubmit={handleSave} className="space-y-4 p-4 sm:p-6">
               {!editing && (
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Member</label>
@@ -335,7 +335,7 @@ export function DietsModule({ role }: { role: UserRole }) {
                 />
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Quantity</label>
                   <input

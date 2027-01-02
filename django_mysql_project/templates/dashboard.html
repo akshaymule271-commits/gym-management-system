@@ -7,7 +7,7 @@
       <div class="col-md-3"><div class="card p-3"><div class="text-muted small">Total Members</div><div class="fs-3 fw-bold">{{ total_members }}</div></div></div>
       <div class="col-md-3"><div class="card p-3"><div class="text-muted small">Active / Expired</div><div class="fs-3 fw-bold">{{ active_members }} / {{ expired_members }}</div></div></div>
       <div class="col-md-3"><div class="card p-3"><div class="text-muted small">Today Attendance</div><div class="fs-3 fw-bold">{{ today_attendance }}</div></div></div>
-      <div class="col-md-3"><div class="card p-3"><div class="text-muted small">Total Revenue</div><div class="fs-3 fw-bold">${{ total_revenue }}</div></div></div>
+      <div class="col-md-3"><div class="card p-3"><div class="text-muted small">Total Revenue</div><div class="fs-3 fw-bold">{{ total_revenue_inr }}</div></div></div>
     </div>
   {% elif user.role == 'trainer' %}
     <h2 class="h4 fw-bold mb-4">Trainer Dashboard — {{ trainer.user.get_full_name }}</h2>

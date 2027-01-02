@@ -7,7 +7,15 @@
     --font-mono: 'JetBrains Mono', ui-monospace, monospace;
   }
 
+  html {
+    min-width: 320px;
+    overflow-x: hidden;
+  }
+
   body {
+    min-width: 320px;
+    margin: 0;
+    overflow-x: hidden;
     font-family: var(--font-body);
   }
 
@@ -37,4 +45,18 @@
   .print-only {
     display: block !important;
   }
+}
+
+
+/* Shared small-screen safeguards for dense admin pages and dialogs. */
+@media (max-width: 639px) {
+  main { min-width: 0; }
+  main input, main select, main textarea, main button { max-width: 100%; }
+  main table { min-width: 620px; }
+  [role="dialog"] { max-height: calc(100dvh - 1.5rem); overflow-y: auto; }
+}
+
+@media (max-width: 375px) {
+  main { padding-left: 0.75rem !important; padding-right: 0.75rem !important; }
+  main h2 { font-size: 1.125rem; line-height: 1.5rem; }
 }

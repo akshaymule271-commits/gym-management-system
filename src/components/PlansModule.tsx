@@ -1,3 +1,4 @@
+import { formatCurrency } from '../lib/currency';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, Check, X, Power } from 'lucide-react';
 import { apiFetch } from '../lib/api';
@@ -189,7 +190,7 @@ export function PlansModule({ role }: { role: UserRole }) {
 
                   <div className="mt-4 flex items-baseline gap-1 border-b border-slate-100 pb-4">
                     <span className="font-mono-tabular text-3xl font-bold text-slate-900">
-                      ${Number(p.price).toFixed(0)}
+                      {formatCurrency(p.price)}
                     </span>
                     <span className="text-xs text-slate-500">/ {p.duration_days} days</span>
                   </div>
@@ -211,8 +212,8 @@ export function PlansModule({ role }: { role: UserRole }) {
       )}
 
       {showModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <div className="w-full max-w-md rounded-lg border border-slate-200 bg-white shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/50 p-3 sm:p-4">
+          <div className="my-auto max-h-[calc(100dvh-1.5rem)] w-full max-w-md overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
               <h3 className="text-base font-semibold text-slate-900">
                 {editing ? 'Edit Membership Plan' : 'New Membership Plan'}
@@ -225,7 +226,7 @@ export function PlansModule({ role }: { role: UserRole }) {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <form onSubmit={handleSave} className="p-6 space-y-4">
+            <form onSubmit={handleSave} className="space-y-4 p-4 sm:p-6">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Plan Name</label>
                 <input
@@ -237,7 +238,7 @@ export function PlansModule({ role }: { role: UserRole }) {
                   className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Duration (Days)</label>
                   <input
@@ -250,7 +251,7 @@ export function PlansModule({ role }: { role: UserRole }) {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Price ($)</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Price (&#8377;)</label>
                   <input
                     type="number"
                     min={0}

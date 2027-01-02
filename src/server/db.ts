@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { COLLECTIONS } from './firebase.ts';
+import { COLLECTIONS, getDb } from './firebase.ts';
+import { formatCurrency } from '../lib/currency.ts';
 import {
   claimOnce,
   countRows,
@@ -119,6 +120,8 @@ export async function initSchema(): Promise<void> {
     });
   }
 
+  await migrateLegacyCurrencyToINR();
+
   for (const member of await loadRows(COLLECTIONS.members)) {
     if (!member.qr_token) {
       await updateRow(COLLECTIONS.members, member.id, { qr_token: crypto.randomUUID() });
@@ -126,6 +129,73 @@ export async function initSchema(): Promise<void> {
   }
 
   await backfillMembershipHistory();
+}
+
+/**
+ * Convert existing unmarked Firestore money values once. Each document is
+ * transactionally marked as INR with its amount update, so overlapping
+ * serverless cold starts and retries cannot multiply a value twice.
+ */
+async function migrateLegacyCurrencyToINR(): Promise<void> {
+  const configuredRate = Number(process.env.USD_INR_EXCHANGE_RATE ?? '83');
+  if (!Number.isFinite(configuredRate) || configuredRate <= 0) {
+    throw new Error('USD_INR_EXCHANGE_RATE must be a positive number.');
+  }
+
+  const db = getDb();
+  const settingRef = db.collection(COLLECTIONS.settings).doc('currency');
+  const rate = await db.runTransaction(async (transaction) => {
+    const setting = await transaction.get(settingRef);
+    const savedRate = Number(setting.get('legacy_usd_inr_rate'));
+    if (Number.isFinite(savedRate) && savedRate > 0) return savedRate;
+    transaction.set(
+      settingRef,
+      { currency_code: 'USD', legacy_usd_inr_rate: configuredRate, migration_state: 'in_progress', updated_at: sqlNow() },
+      { merge: true }
+    );
+    return configuredRate;
+  });
+  const moneyCollections = [
+    [COLLECTIONS.plans, 'price'],
+    [COLLECTIONS.trainers, 'salary'],
+    [COLLECTIONS.payments, 'amount'],
+    [COLLECTIONS.fines, 'amount'],
+  ] as const;
+
+  for (const [collection, field] of moneyCollections) {
+    const rows = await db.collection(collection).get();
+    for (const row of rows.docs) {
+      await db.runTransaction(async (transaction) => {
+        const current = await transaction.get(row.ref);
+        if (!current.exists || current.get('currency_code') === 'INR') return;
+        const legacyAmount = Number(current.get(field));
+        if (!Number.isFinite(legacyAmount)) {
+          throw new Error(`Cannot convert ${collection}/${row.id}: invalid ${field}.`);
+        }
+        transaction.update(row.ref, {
+          [field]: Math.round((legacyAmount * rate + Number.EPSILON) * 100) / 100,
+          currency_code: 'INR',
+          currency_conversion_rate: rate,
+        });
+      });
+    }
+  }
+
+  const notifications = await db.collection(COLLECTIONS.notifications).get();
+  for (const row of notifications.docs) {
+    await db.runTransaction(async (transaction) => {
+      const current = await transaction.get(row.ref);
+      if (!current.exists || current.get('currency_code') === 'INR') return;
+      const oldMessage = String(current.get('message') ?? '');
+      if (!/\$\s?[\d,]+(?:\.\d{1,2})?/.test(oldMessage)) return;
+      const message = oldMessage.replace(/\$\s?([\d,]+(?:\.\d{1,2})?)/g, (_match, amount: string) => {
+        return formatCurrency(Number(amount.replaceAll(',', '')) * rate);
+      });
+      transaction.update(row.ref, { message, currency_code: 'INR', currency_conversion_rate: rate });
+    });
+  }
+
+  await settingRef.set({ currency_code: 'INR', legacy_usd_inr_rate: rate, updated_at: sqlNow() }, { merge: true });
 }
 
 function daysBetween(fromDate: string, toDate: string): number {
@@ -301,7 +371,8 @@ async function seedDemoData(): Promise<void> {
     user_id: trainer1UserId,
     specialization: 'Strength & Conditioning',
     experience_years: 8,
-    salary: 6200,
+    salary: 62000,
+    currency_code: 'INR',
     bio: 'NSCA certified coach focused on barbell mechanics, Olympic lifts, and athletic power.',
     created_at: sqlNow(),
   });
@@ -309,7 +380,8 @@ async function seedDemoData(): Promise<void> {
     user_id: trainer2UserId,
     specialization: 'Hypertrophy & Sports Nutrition',
     experience_years: 6,
-    salary: 5400,
+    salary: 54000,
+    currency_code: 'INR',
     bio: 'Specialist in structured body recomposition, progressive overload, and macro planning.',
     created_at: sqlNow(),
   });
@@ -317,7 +389,8 @@ async function seedDemoData(): Promise<void> {
     user_id: trainer3UserId,
     specialization: 'Mobility & Functional Conditioning',
     experience_years: 5,
-    salary: 4900,
+    salary: 49000,
+    currency_code: 'INR',
     bio: 'Focused on endurance conditioning, core stability, and injury-preventive mobility.',
     created_at: sqlNow(),
   });
@@ -326,7 +399,8 @@ async function seedDemoData(): Promise<void> {
   const pMonthly = await insertRow(COLLECTIONS.plans, {
     name: 'Monthly',
     duration_days: 30,
-    price: 59,
+    price: 4897,
+    currency_code: 'INR',
     benefits: 'Full gym floor access, Locker room & showers, 1 baseline fitness assessment',
     description: '',
     is_active: 1,
@@ -335,7 +409,8 @@ async function seedDemoData(): Promise<void> {
   const pQuarterly = await insertRow(COLLECTIONS.plans, {
     name: 'Quarterly',
     duration_days: 90,
-    price: 159,
+    price: 13197,
+    currency_code: 'INR',
     benefits: 'Full gym floor access, 2 trainer check-ins, Custom workout split, Body composition tracking',
     description: '',
     is_active: 1,
@@ -344,7 +419,8 @@ async function seedDemoData(): Promise<void> {
   const pHalfYearly = await insertRow(COLLECTIONS.plans, {
     name: 'Half-Yearly',
     duration_days: 180,
-    price: 289,
+    price: 23987,
+    currency_code: 'INR',
     benefits: 'Unlimited floor & turf access, Bi-weekly trainer coaching, Custom workout & diet plans, Priority booking',
     description: '',
     is_active: 1,
@@ -353,7 +429,8 @@ async function seedDemoData(): Promise<void> {
   const pYearly = await insertRow(COLLECTIONS.plans, {
     name: 'Yearly',
     duration_days: 365,
-    price: 499,
+    price: 41417,
+    currency_code: 'INR',
     benefits: 'All-access pass, Dedicated personal trainer, Weekly nutrition & progress reviews, Guest passes (2/month)',
     description: '',
     is_active: 1,
@@ -423,13 +500,13 @@ async function seedDemoData(): Promise<void> {
   }
 
   // Payments
-  const mkPayment = (d: DbRow) => insertRow(COLLECTIONS.payments, { created_at: sqlNow(), ...d });
-  await mkPayment({ member_id: memberIds[0], plan_id: pYearly, amount: 499, payment_date: addDaysISO(today, -120), payment_method: 'Card', transaction_id: 'TXN-984120', status: 'Completed', confirmed_by: adminUserId, confirmed_at: addDaysISO(today, -120) + 'T09:15:00Z', receipt_number: 'RCP-2026-0001', notes: 'Annual upfront payment' });
-  await mkPayment({ member_id: memberIds[1], plan_id: pQuarterly, amount: 159, payment_date: addDaysISO(today, -86), payment_method: 'UPI', transaction_id: 'UPI-442190', status: 'Completed', confirmed_by: adminUserId, confirmed_at: addDaysISO(today, -86) + 'T11:20:00Z', receipt_number: 'RCP-2026-0002', notes: 'Quarterly renewal' });
-  await mkPayment({ member_id: memberIds[2], plan_id: pHalfYearly, amount: 289, payment_date: addDaysISO(today, -45), payment_method: 'Card', transaction_id: 'TXN-991043', status: 'Completed', confirmed_by: adminUserId, confirmed_at: addDaysISO(today, -45) + 'T16:40:00Z', receipt_number: 'RCP-2026-0003', notes: 'Half-yearly enrollment' });
-  await mkPayment({ member_id: memberIds[3], plan_id: pMonthly, amount: 59, payment_date: addDaysISO(today, -40), payment_method: 'Cash', transaction_id: 'CASH-0018', status: 'Completed', confirmed_by: adminUserId, confirmed_at: addDaysISO(today, -40) + 'T10:05:00Z', receipt_number: 'RCP-2026-0004', notes: 'Initial monthly fee' });
-  await mkPayment({ member_id: memberIds[4], plan_id: pQuarterly, amount: 159, payment_date: addDaysISO(today, -1), payment_method: 'UPI', transaction_id: 'UPI-882104', status: 'Pending', confirmed_by: null, confirmed_at: null, receipt_number: 'RCP-2026-0005', notes: 'Awaiting UPI settlement verification' });
-  await mkPayment({ member_id: memberIds[5], plan_id: pMonthly, amount: 59, payment_date: addDaysISO(today, -25), payment_method: 'Card', transaction_id: 'TXN-998812', status: 'Completed', confirmed_by: adminUserId, confirmed_at: addDaysISO(today, -25) + 'T14:10:00Z', receipt_number: 'RCP-2026-0006', notes: 'Monthly card payment' });
+  const mkPayment = (d: DbRow) => insertRow(COLLECTIONS.payments, { created_at: sqlNow(), currency_code: 'INR', ...d });
+  await mkPayment({ member_id: memberIds[0], plan_id: pYearly, amount: 41417, payment_date: addDaysISO(today, -120), payment_method: 'Card', transaction_id: 'TXN-984120', status: 'Completed', confirmed_by: adminUserId, confirmed_at: addDaysISO(today, -120) + 'T09:15:00Z', receipt_number: 'RCP-2026-0001', notes: 'Annual upfront payment' });
+  await mkPayment({ member_id: memberIds[1], plan_id: pQuarterly, amount: 13197, payment_date: addDaysISO(today, -86), payment_method: 'UPI', transaction_id: 'UPI-442190', status: 'Completed', confirmed_by: adminUserId, confirmed_at: addDaysISO(today, -86) + 'T11:20:00Z', receipt_number: 'RCP-2026-0002', notes: 'Quarterly renewal' });
+  await mkPayment({ member_id: memberIds[2], plan_id: pHalfYearly, amount: 23987, payment_date: addDaysISO(today, -45), payment_method: 'Card', transaction_id: 'TXN-991043', status: 'Completed', confirmed_by: adminUserId, confirmed_at: addDaysISO(today, -45) + 'T16:40:00Z', receipt_number: 'RCP-2026-0003', notes: 'Half-yearly enrollment' });
+  await mkPayment({ member_id: memberIds[3], plan_id: pMonthly, amount: 4897, payment_date: addDaysISO(today, -40), payment_method: 'Cash', transaction_id: 'CASH-0018', status: 'Completed', confirmed_by: adminUserId, confirmed_at: addDaysISO(today, -40) + 'T10:05:00Z', receipt_number: 'RCP-2026-0004', notes: 'Initial monthly fee' });
+  await mkPayment({ member_id: memberIds[4], plan_id: pQuarterly, amount: 13197, payment_date: addDaysISO(today, -1), payment_method: 'UPI', transaction_id: 'UPI-882104', status: 'Pending', confirmed_by: null, confirmed_at: null, receipt_number: 'RCP-2026-0005', notes: 'Awaiting UPI settlement verification' });
+  await mkPayment({ member_id: memberIds[5], plan_id: pMonthly, amount: 4897, payment_date: addDaysISO(today, -25), payment_method: 'Card', transaction_id: 'TXN-998812', status: 'Completed', confirmed_by: adminUserId, confirmed_at: addDaysISO(today, -25) + 'T14:10:00Z', receipt_number: 'RCP-2026-0006', notes: 'Monthly card payment' });
 
   const mkWorkout = (d: DbRow) => insertRow(COLLECTIONS.workouts, { is_completed: 0, completed_at: null, created_at: sqlNow(), updated_at: sqlNow(), ...d });
   await mkWorkout({ member_id: memberIds[0], trainer_id: t1, title: 'Lower Body Strength Foundation', goal: 'Build posterior chain strength', exercise_name: 'Barbell Back Squat', sets: 4, repetitions: '6-8', duration_minutes: 25, rest_seconds: 120, schedule_day: 'Monday', is_completed: 1, completed_at: addDaysISO(today, -2) + 'T08:30:00Z' });
@@ -486,10 +563,10 @@ async function seedDemoData(): Promise<void> {
     { offset: -5, weight: 84.9, height: 181, bf: 17.5, chest: 105.5, waist: 83.5, arm: 37, note: 'Strength & conditioning progress' },
   ]) await mkProgress(memberIds[1], h);
 
-  await insertRow(COLLECTIONS.notifications, { user_id: memberUserIds[0], title: 'Payment Confirmed', message: 'Your payment of $499.00 (Receipt RCP-2026-0001) for Yearly plan is confirmed.', category: 'payment', is_read: 1, created_at: sqlNow() });
+  await insertRow(COLLECTIONS.notifications, { user_id: memberUserIds[0], title: 'Payment Confirmed', message: `Your payment of ${formatCurrency(41417)} (Receipt RCP-2026-0001) for Yearly plan is confirmed.`, category: 'payment', is_read: 1, currency_code: 'INR', created_at: sqlNow() });
   await insertRow(COLLECTIONS.notifications, { user_id: memberUserIds[0], title: 'New Workout Plan Assigned', message: 'Coach Elena Jenkins assigned "Upper Body Push & Pull" to your weekly schedule.', category: 'workout', is_read: 0, created_at: sqlNow() });
   await insertRow(COLLECTIONS.notifications, { user_id: memberUserIds[0], title: 'Diet Plan Updated', message: 'Coach Elena Jenkins updated your Breakfast, Lunch, Snacks, and Dinner targets.', category: 'diet', is_read: 0, created_at: sqlNow() });
-  await insertRow(COLLECTIONS.notifications, { user_id: memberUserIds[4], title: 'Payment Pending Verification', message: 'Your UPI payment of $159.00 (UPI-882104) is awaiting admin confirmation.', category: 'payment', is_read: 0, created_at: sqlNow() });
+  await insertRow(COLLECTIONS.notifications, { user_id: memberUserIds[4], title: 'Payment Pending Verification', message: `Your UPI payment of ${formatCurrency(13197)} (UPI-882104) is awaiting admin confirmation.`, category: 'payment', is_read: 0, currency_code: 'INR', created_at: sqlNow() });
 
   await syncMembershipStatusesAndNotify();
 }

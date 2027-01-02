@@ -47,6 +47,7 @@ export const COLLECTIONS = {
   steamSettings: 'steam_bath_settings',
   steamBlocks: 'steam_bath_blocks',
   steamAppointments: 'steam_bath_appointments',
+  settings: 'application_settings',
   counters: 'counters',
   locks: 'locks',
 } as const;

@@ -1,3 +1,4 @@
+import { formatCurrency } from '../lib/currency';
 import React, { useEffect, useState } from 'react';
 import { apiFetch } from '../lib/api';
 import { SimpleBarChart, LineTrendChart } from './Charts';
@@ -50,7 +51,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (tab: string) => vo
 
   const kpis = data.kpis;
   const charts = data.charts;
-  const money = (value: number) => `$${Number(value || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+  const money = formatCurrency;
   const cards = [
     ['Total Members', kpis.totalMembers, 'All registered members'],
     ['Active Members', kpis.activeMembers, 'Current memberships'],
@@ -66,7 +67,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (tab: string) => vo
     ['Total Fine Amount', money(kpis.totalFineAmount), 'Fines issued'],
   ];
   const chartCards = [
-    ['Monthly Revenue', charts.monthlyRevenue, ' $', '#2563EB'],
+    ['Monthly Revenue', charts.monthlyRevenue, ' \u20B9', '#2563EB'],
     ['New Registrations', charts.monthlyRegistrations, ' members', '#0F766E'],
     ['Daily Attendance', charts.dailyAttendance, ' visits', '#7C3AED'],
     ['Monthly Attendance Trends', charts.monthlyAttendance, ' visits', '#0891B2'],
@@ -96,7 +97,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (tab: string) => vo
         </div>
       </div>
       {error && <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>}
-      <section className="grid grid-cols-2 gap-3 xl:grid-cols-4" aria-label="Gym key performance indicators">
+      <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="Gym key performance indicators">
         {cards.map(([label, value, caption]) => <div key={String(label)} className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
           <div className="text-xs font-medium text-slate-500">{label}</div>
           <div className="mt-1 break-words font-mono-tabular text-xl font-bold text-slate-900">{value}</div>
@@ -151,7 +152,7 @@ function AdminDashboardLegacy({ onNavigate }: { onNavigate: (tab: string) => voi
       </div>
 
       {/* KPI Summary Grid */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-lg border border-slate-200 bg-white p-4">
           <div className="text-xs text-slate-500">Total Members</div>
           <div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">{kpis.totalMembers}</div>
@@ -162,10 +163,10 @@ function AdminDashboardLegacy({ onNavigate }: { onNavigate: (tab: string) => voi
         <div className="rounded-lg border border-slate-200 bg-white p-4">
           <div className="text-xs text-slate-500">Total Revenue</div>
           <div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">
-            ${Number(kpis.totalRevenue).toLocaleString()}
+            {formatCurrency(kpis.totalRevenue)}
           </div>
           <div className="mt-1 font-mono-tabular text-xs text-amber-700">
-            ${Number(kpis.pendingPaymentsAmount).toLocaleString()} Pending ({kpis.pendingPaymentsCount})
+            {formatCurrency(kpis.pendingPaymentsAmount)} Pending ({kpis.pendingPaymentsCount})
           </div>
         </div>
         <div className="rounded-lg border border-slate-200 bg-white p-4">
@@ -217,7 +218,7 @@ function AdminDashboardLegacy({ onNavigate }: { onNavigate: (tab: string) => voi
           </div>
           <SimpleBarChart
             data={revenueByMethod.map((r: any) => ({ label: r.method, value: r.total }))}
-            unit=" USD"
+            unit=" \u20B9"
             barColor="#2563EB"
           />
         </div>
@@ -281,7 +282,7 @@ function AdminDashboardLegacy({ onNavigate }: { onNavigate: (tab: string) => voi
                 </div>
                 <div className="text-right">
                   <div className="font-mono-tabular font-semibold text-slate-900">
-                    ${Number(py.amount).toFixed(2)}
+                    {formatCurrency(py.amount)}
                   </div>
                   <StatusText status={py.status} />
                 </div>
@@ -356,7 +357,7 @@ export function TrainerDashboard({ onNavigate }: { onNavigate: (tab: string) => 
         </p>
       </div>
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-lg border border-slate-200 bg-white p-4">
           <div className="text-xs text-slate-500">Assigned Members</div>
           <div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900">
@@ -541,7 +542,7 @@ export function MemberDashboard({ onNavigate }: { onNavigate: (tab: string) => v
       </div>
 
       {/* Summary Grid */}
-      <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
         <div className="rounded-lg border border-slate-200 bg-white p-4">
           <div className="text-xs text-slate-500">Current Plan</div>
           <div className="mt-1 font-display text-lg font-bold text-slate-900">
@@ -709,7 +710,7 @@ export function MemberDashboard({ onNavigate }: { onNavigate: (tab: string) => v
             {payments[0] && (
               <div className="pt-1 flex items-center justify-between text-slate-700">
                 <span>Latest Payment ({payments[0].receipt_number})</span>
-                <span className="font-mono-tabular font-semibold">${Number(payments[0].amount).toFixed(2)}</span>
+                <span className="font-mono-tabular font-semibold">{formatCurrency(payments[0].amount)}</span>
               </div>
             )}
           </div>
